@@ -267,7 +267,146 @@ pub fn completed_agent(
     rows
 }
 
+/// One tool invocation inside a run of consecutive calls.
+///
+/// A run is rendered as a single tree: one line per step instead of a full
+/// call block plus a full result block, so a fast model no longer floods the
+/// transcript with tool output.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    /// Tool name.
+    pub name: String,
+    /// Compact argument shown in parentheses.
+    pub detail: String,
+    /// One-line result summary; empty while running.
+    pub result: String,
+    /// Whether the tool failed.
+    pub is_error: bool,
+    /// Whether the call is still executing.
+    pub running: bool,
+    /// Measured duration once finished.
+    pub duration_ms: u64,
+}
+
+impl Step {
+    /// Start a step from the tool name and its input.
+    pub fn new(name: &str, input: &Value) -> Self {
+        Self {
+            name: plain(name),
+            detail: detail(name, input),
+            result: String::new(),
+            is_error: false,
+            running: true,
+            duration_ms: 0,
+        }
+    }
+    /// Attach the final output and duration.
+    pub fn finish(&mut self, output: &str, is_error: bool, duration_ms: u64) {
+        self.result = summarize(&self.name, output, is_error, duration_ms);
+        self.is_error = is_error;
+        self.running = false;
+        self.duration_ms = duration_ms;
+    }
+}
+
+/// Render a run of consecutive tool calls as a compact tree.
+pub fn tree(steps: &[Step], width: usize) -> Vec<String> {
+    let glyphs = widgets::Glyphs::detect();
+    let width = width.max(8);
+    let (head, branch, last) = if glyphs.ascii {
+        ("* ", "| ", "` ")
+    } else {
+        ("⏺ ", "├ ", "╰ ")
+    };
+    let body = width.saturating_sub(2);
+    let mut rows = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        let connector = if index == 0 {
+            head
+        } else if index + 1 == steps.len() {
+            last
+        } else {
+            branch
+        };
+        let mut line = format!("{connector}{}", step.name);
+        if !step.detail.is_empty() {
+            line.push('(');
+            line.push_str(&step.detail);
+            line.push(')');
+        }
+        if step.running {
+            line.push_str(if glyphs.ascii { "  .." } else { "  …" });
+        } else if !step.result.is_empty() {
+            line.push_str("  ");
+            line.push_str(&step.result);
+        }
+        rows.push(widgets::ellipsis(&line, body, glyphs.ascii));
+    }
+    rows
+}
+
+/// Collapse a finished result into one short phrase.
+fn summarize(name: &str, output: &str, is_error: bool, duration_ms: u64) -> String {
+    let clean = plain(output);
+    let mut lines = clean.lines().filter(|line| !line.trim().is_empty());
+    let first = lines.next().unwrap_or("").trim().to_owned();
+    if is_error {
+        return format!("ошибка · {first}");
+    }
+    match name {
+        "Read" => format!("{} стр.", lines.count() + usize::from(!first.is_empty())),
+        "LS" | "Glob" => format!("{}", lines.count() + usize::from(!first.is_empty())),
+        "Grep" => format!("{} совп.", lines.count() + usize::from(!first.is_empty())),
+        "Bash" => {
+            let exit = clean.lines().find_map(|line| {
+                line.strip_prefix("[exit code: ")
+                    .and_then(|s| s.strip_suffix(']'))
+            });
+            let status = exit.map_or_else(
+                || {
+                    if clean.contains("finished=false") {
+                        "в фоне".into()
+                    } else {
+                        "готово".into()
+                    }
+                },
+                |code| format!("exit {code}"),
+            );
+            format!("{status} · {}", seconds(duration_ms))
+        }
+        "Write" => format!("записано · {}", seconds(duration_ms)),
+        "Edit" | "MultiEdit" | "NotebookEdit" | "apply_patch" => {
+            format!("готово · {}", seconds(duration_ms))
+        }
+        _ => {
+            if duration_ms >= 250 {
+                format!("{} · {}", first, seconds(duration_ms))
+            } else {
+                first
+            }
+        }
+    }
+}
+
+fn seconds(ms: u64) -> String {
+    if ms < 60_000 {
+        format!("{:.1}с", ms as f64 / 1000.0)
+    } else {
+        format!("{}м {:02}с", ms / 60_000, (ms % 60_000) / 1000)
+    }
+}
+
 fn invocation(name: &str, input: &Value) -> String {
+    let detail = detail(name, input);
+    if detail.is_empty() {
+        plain(name)
+    } else {
+        format!("{}({detail})", plain(name))
+    }
+}
+
+/// Compact argument text for a tool call, before the name is attached.
+fn detail(name: &str, input: &Value) -> String {
     let path = || value(input, &["path", "file_path", "notebook_path"]);
     let detail = match name {
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "LS" => path(),
@@ -303,12 +442,7 @@ fn invocation(name: &str, input: &Value) -> String {
         "TodoWrite" => "tasks".into(),
         _ => String::new(),
     };
-    let detail = detail.replace('\r', "").replace('\n', " ↵ ");
-    if detail.is_empty() {
-        plain(name)
-    } else {
-        format!("{}({detail})", plain(name))
-    }
+    detail.replace('\r', "").replace('\n', " ↵ ")
 }
 
 fn value(input: &Value, keys: &[&str]) -> String {
@@ -445,6 +579,52 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_calls_collapse_into_one_line_each() {
+        let mut read = Step::new("Read", &json!({"path": "src/main.rs"}));
+        read.finish("1\n2\n3\n", false, 12);
+        let mut edit = Step::new("Edit", &json!({"path": "src/app.rs"}));
+        edit.finish("ok", false, 5);
+        let rows = tree(&[read, edit], 80);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].starts_with('\u{23fa}'), "{}", rows[0]);
+        assert!(rows[0].contains("Read(src/main.rs)"));
+        assert!(rows[0].contains("3 стр."));
+        assert!(rows[1].starts_with('\u{2570}'), "{}", rows[1]);
+        assert!(rows[1].contains("Edit(src/app.rs)"));
+        assert!(rows.iter().all(|row| !row.contains('\n')));
+    }
+
+    #[test]
+    fn running_step_has_no_result_and_errors_are_reported_inline() {
+        let running = Step::new("Bash", &json!({"command": "cargo build"}));
+        let rows = tree(&[running], 80);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains("Bash(cargo build)"));
+        assert!(!rows[0].contains("exit"));
+
+        let mut failed = Step::new("Bash", &json!({"command": "false"}));
+        failed.finish("[exit code: 1]\nboom", true, 40);
+        let rows = tree(&[failed], 80);
+        assert!(rows[0].contains("ошибка"), "{}", rows[0]);
+        assert!(rows[0].contains("exit code: 1"));
+    }
+
+    #[test]
+    fn tree_rows_stay_inside_the_terminal_width() {
+        let mut step = Step::new("Bash", &json!({"command": "x".repeat(400)}));
+        step.finish("done", false, 1500);
+        for width in [12, 20, 40, 80] {
+            let rows = tree(&[step.clone()], width);
+            for row in &rows {
+                assert!(
+                    unicode_width::UnicodeWidthStr::width(plain(row).as_str()) <= width,
+                    "{row}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn short_invocations_and_other_tools_remain_readable() {
         let short = started("Bash", &json!({"command":"git status"}), 80);
         assert_eq!(short.len(), 1);
@@ -454,5 +634,33 @@ mod tests {
         assert_eq!(rows.len(), 4);
         assert!(rows[0].contains("Read("));
         assert!(rows[3].contains("стр."));
+    }
+
+    #[test]
+    fn consecutive_calls_render_as_one_compact_tree() {
+        let mut steps = vec![
+            Step::new("Read", &json!({"path": "src/main.rs"})),
+            Step::new("Bash", &json!({"command": "cargo test"})),
+        ];
+        steps[0].finish("a\nb\nc", false, 40);
+        steps[1].finish("[exit code: 0]\nok", false, 3200);
+        let rows = tree(&steps, 80);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].contains("Read(src/main.rs)"));
+        assert!(rows[0].contains("3 стр."));
+        assert!(rows[1].contains("Bash(cargo test)"));
+        assert!(rows[1].contains("exit 0"));
+        assert!(rows[1].contains("3.2с"));
+    }
+
+    #[test]
+    fn failed_step_keeps_the_first_error_line_and_reports_running() {
+        let mut step = Step::new("Edit", &json!({"path": "src/lib.rs"}));
+        assert!(tree(&[step.clone()], 80)[0].contains('…'));
+        step.finish("no such file\nmore", true, 12);
+        let rows = tree(&[step], 80);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains("ошибка"));
+        assert!(rows[0].contains("no such file"));
     }
 }

@@ -133,7 +133,7 @@ def main():
             )
             context_row = next((row for row in screen.splitlines() if "ctx " in row), "")
             assert "\x1b[38;5;239m▯" in context_row, f"wrong context color: {context_row!r}"
-            assert "Несколько вызовов инструмента в одном" in screen, "header was drawn at the wrong width"
+            assert "ПОСЛЕДНИЕ ВЕРСИИ" in screen, "header was drawn at the wrong width"
             for rows, columns in ((36, 120), (30, 100)):
                 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
                 deadline = time.time() + 5

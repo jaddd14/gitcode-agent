@@ -23,6 +23,12 @@ pub struct Compaction {
     pub automatic: bool,
     cached: Option<CachedSummary>,
     manual_usage: Vec<(Usage, u64)>,
+    /// Size of the request right after the last automatic summary.
+    ///
+    /// The next summary waits for the conversation to grow by ten percent of the
+    /// window beyond this size, so a compaction is never repeated just because
+    /// the retained tail plus the summary still sits near the threshold.
+    after_compaction: u64,
 }
 
 struct CachedSummary {
@@ -54,6 +60,7 @@ impl Compaction {
             automatic: true,
             cached: None,
             manual_usage: Vec::new(),
+            after_compaction: 0,
         }
     }
 
@@ -104,6 +111,7 @@ impl Compaction {
     pub fn clear(&mut self) {
         self.cached = None;
         self.manual_usage.clear();
+        self.after_compaction = 0;
     }
 
     /// Serialize a checkpoint only when it matches the stored conversation prefix.
@@ -260,14 +268,16 @@ impl Compaction {
             if !self.automatic {
                 return Ok((projected, Vec::new()));
             }
-            if estimated < (self.window as f64 * self.threshold) as u64 {
+            if estimated < (self.window as f64 * self.threshold) as u64
+                || estimated < self.after_compaction.saturating_add(self.window / 10)
+            {
                 return Ok((projected, Vec::new()));
             }
         }
         // Retain a token-sized recent tail, not merely a fixed number of messages.
         // Keep at least the latest two records and never split a tool/result pair.
         let old_boundary = self.cached.as_ref().map_or(0, |cache| cache.boundary);
-        let boundary = recent_boundary(messages, old_boundary, self.window / 5)?;
+        let boundary = recent_boundary(messages, old_boundary, self.window / 10)?;
         let Some(boundary) = boundary else {
             return Ok((projected, Vec::new()));
         };
@@ -323,6 +333,9 @@ impl Compaction {
             return Err("резюме не уменьшило контекст; полная история сохранена".into());
         }
         self.cached = Some(candidate);
+        // Remember the compacted size so the next automatic summary waits for
+        // real growth instead of firing again on the same conversation.
+        self.after_compaction = estimate(&compacted)?;
         Ok((compacted, request_usage))
     }
 }

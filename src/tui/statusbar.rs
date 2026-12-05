@@ -10,19 +10,27 @@ pub(crate) struct ContextEstimate {
     pub window: u64,
 }
 
+/// Token estimate for the tool schemas, which never change at runtime.
+///
+/// Rebuilding every JSON schema on each status refresh cost real time in long
+/// sessions; the value is now computed once per process.
+fn tools_estimate() -> u64 {
+    static CACHE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let definitions = crate::tools::Tools::definitions();
+        serde_json::to_vec(&definitions).map_or(0, |body| (body.len() as u64).div_ceil(3))
+    })
+}
+
 impl ContextEstimate {
     pub fn calculate(
         compaction: &crate::agent::context::Compaction,
         system: &str,
         messages: &[crate::provider::canonical::Message],
     ) -> Result<Self, String> {
-        let definitions = crate::tools::Tools::definitions();
         Ok(Self {
             system: (system.len() as u64).div_ceil(3),
-            tools: (serde_json::to_vec(&definitions)
-                .map_err(|_| "cannot estimate tools")?
-                .len() as u64)
-                .div_ceil(3),
+            tools: tools_estimate(),
             messages: compaction.estimate_projection(messages)?,
             window: compaction.window.max(1),
         })

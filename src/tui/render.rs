@@ -80,10 +80,11 @@ impl Frame {
         }
         let glyphs = super::widgets::Glyphs::detect();
         let view = editor.view(width.saturating_sub(4).max(1));
-        let activity_rows = usize::from(status.busy)
-            + usize::from(status.retry_notice.is_some())
-            + usize::from(status.busy && status.retry_notice.is_some())
-            + usize::from(status.busy || status.retry_notice.is_some());
+        let retrying = status.retry_notice.is_some();
+        // One activity row, plus the blank separator: a retry notice takes the
+        // place of the thinking row instead of adding a second line, so the
+        // composer never jumps while a reconnect is in flight.
+        let activity_rows = usize::from(status.busy || retrying) * 2;
         let agent_rows = status
             .subagents
             .len()
@@ -140,11 +141,7 @@ impl Frame {
                 "▲ "
             };
             above.push(clip(&format!("{prefix}{notice}"), width));
-            if status.busy {
-                above.push(String::new());
-            }
-        }
-        if status.busy {
+        } else if status.busy {
             let verb = if status.compacting {
                 "Сжимаю контекст"
             } else {
@@ -1143,5 +1140,48 @@ mod clipboard_notice_tests {
                 ColorMode::TrueColor
             )));
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod retry_notice_tests {
+    use super::*;
+    use crate::tui::input::Editor;
+
+    #[test]
+    fn retry_notice_replaces_the_thinking_row_and_keeps_the_layout() {
+        let busy = Status {
+            busy: true,
+            elapsed_secs: 42,
+            turn_output: 7,
+            ..Status::default()
+        };
+        let idle = Frame::input(&Editor::default(), &busy, 80, 24);
+        let thinking = idle
+            .lines
+            .iter()
+            .position(|line| line.contains("Думаю"))
+            .unwrap();
+        assert!(idle.lines[thinking].contains("42с"));
+
+        let retrying = Status {
+            retry_notice: Some("Переподключаюсь · попытка 1/3 · через 2с".into()),
+            ..busy.clone()
+        };
+        let frame = Frame::input(&Editor::default(), &retrying, 80, 24);
+        assert_eq!(frame.lines.len(), idle.lines.len());
+        assert_eq!(frame.cursor, idle.cursor);
+        assert!(!frame.lines.iter().any(|line| line.contains("Думаю")));
+        let notice = frame
+            .lines
+            .iter()
+            .position(|line| line.contains("Переподключаюсь"))
+            .unwrap();
+        assert_eq!(notice, thinking, "the notice must take the same row");
+
+        // Once the reconnect succeeds the row comes back with the same counters.
+        let restored = Frame::input(&Editor::default(), &busy, 80, 24);
+        assert_eq!(restored.lines, idle.lines);
     }
 }

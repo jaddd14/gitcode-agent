@@ -68,10 +68,10 @@ const WINGED_G_ASCII: [&str; INFO_PANEL_ROWS] = [
     "",
     "",
 ];
-/// Release highlights from the bundled changelog, available without network access.
+/// Release highlights taken from the bundled changelog at build time.
 pub const NEWS: [(&str, &str); 2] = [
-    ("0.2.2", "Надёжные вызовы инструментов"),
-    ("0.2.1", "Темы и цвета интерфейса"),
+    (env!("GITCODE_NEWS0_VERSION"), env!("GITCODE_NEWS0_TEXT")),
+    (env!("GITCODE_NEWS1_VERSION"), env!("GITCODE_NEWS1_TEXT")),
 ];
 
 /// Header metadata supplied by orchestration without synchronous git or network calls.
@@ -161,18 +161,25 @@ impl Header<'_> {
         let ascii = widgets::Glyphs::detect().ascii;
         let bullet = if ascii { "*" } else { "●" };
         let body = if inner_width < 65 || height < INFO_PANEL_ROWS + 11 {
-            let compact = [
-                " КОМАНДЫ".into(),
-                " /help · список команд".into(),
-                " /model · модель  /effort · уровень".into(),
-                format!(" {bullet} 0.2.2 · надёжные вызовы"),
-                format!(" {bullet} 0.2.1 · темы и цвета"),
-            ];
-            compact
-                .into_iter()
-                .take(height.saturating_sub(6).max(1))
-                .map(|line| widgets::fit(&line, inner_width))
-                .collect::<Vec<_>>()
+            // Narrow terminals get one calm brand block: name, version and the
+            // active model. No command dump and no stale release history.
+            let brand = if ascii { "* " } else { "✿ " };
+            let model = if self.model.is_empty() {
+                self.provider.to_owned()
+            } else if self.provider.is_empty() {
+                self.model.to_owned()
+            } else {
+                format!("{} · {}", self.model, self.provider)
+            };
+            [
+                format!(" {brand}gitcode {}", self.version),
+                format!("   {model}"),
+                String::new(),
+            ]
+            .into_iter()
+            .take(height.saturating_sub(3).clamp(1, 3))
+            .map(|line| widgets::fit(&line, inner_width))
+            .collect::<Vec<_>>()
         } else {
             let logo = if ascii { &WINGED_G_ASCII } else { &WINGED_G };
             let copy_width = if width >= RELEASES_MIN_WIDTH {
@@ -194,22 +201,7 @@ impl Header<'_> {
                 String::new(),
                 String::new(),
             ];
-            let descriptions = if release_width >= 68 {
-                [
-                    "Разбор нескольких аргументов инструмента в одном блоке ответа и короткие пояснения модели по ходу работы; меню команд не открывается на обычный текст, а выделение продолжается при прокрутке.",
-                    "Настройка /theme с четырьмя цветовыми схемами и вариантами белого текста; единая палитра интерфейса, аккуратные границы и исправленная обработка управляющих символов.",
-                ]
-            } else if release_width >= 40 {
-                [
-                    "Несколько вызовов инструмента в одном ответе, короткие пояснения по шагам и выделение, которое продолжается при прокрутке.",
-                    "Настройка тем через /theme, единая палитра и более аккуратные элементы интерфейса.",
-                ]
-            } else {
-                [
-                    "Вызовы инструментов в одном ответе, пояснения по шагам и копирование при прокрутке.",
-                    "Выбор тем через /theme и единая палитра интерфейса.",
-                ]
-            };
+            let descriptions = [NEWS[0].1, NEWS[1].1];
             let details = descriptions.map(|description| {
                 release_detail(description, release_width.saturating_sub(3), ascii)
             });
@@ -253,11 +245,8 @@ impl Header<'_> {
                 .collect::<Vec<_>>();
             if width < RELEASES_MIN_WIDTH {
                 rows.push(widgets::fit(" ПОСЛЕДНИЕ ВЕРСИИ", inner_width));
-                for item in [
-                    format!(" {bullet} 0.2.2 · надёжные вызовы"),
-                    format!(" {bullet} 0.2.1 · темы и цвета"),
-                ] {
-                    rows.push(widgets::fit(&item, inner_width));
+                for (version, _) in NEWS {
+                    rows.push(widgets::fit(&format!(" {bullet} {version}"), inner_width));
                 }
             }
             rows
@@ -409,12 +398,23 @@ mod tests {
                 let row = crate::tui::widgets::unstyled(row);
                 assert_eq!(row.width(), width, "{row}");
             }
-            assert!(rows
-                .iter()
-                .any(|row| crate::tui::widgets::unstyled(row).contains("КОМАНДЫ")));
-            assert!(rows
-                .iter()
-                .any(|row| crate::tui::widgets::unstyled(row).contains("0.2.1")));
+            let wide = width.saturating_sub(2) >= 65;
+            if wide {
+                assert!(rows
+                    .iter()
+                    .any(|row| crate::tui::widgets::unstyled(row).contains("КОМАНДЫ")));
+                assert!(rows
+                    .iter()
+                    .any(|row| crate::tui::widgets::unstyled(row).contains(NEWS[1].0)));
+            } else {
+                let text = rows
+                    .iter()
+                    .map(|row| crate::tui::widgets::unstyled(row))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(text.contains("gitcode"), "{text}");
+                assert!(!text.contains("КОМАНДЫ"), "{text}");
+            }
             assert!(!rows.join("\n").contains("[DEFAULT]"));
         }
     }
@@ -476,7 +476,7 @@ mod tests {
         for width in [94, 100, 130, 160] {
             let rows = header.lines(width, &Theme::default(), ColorMode::None);
             let column = 1 + PANEL_LEFT_WIDTH + 3 + COPY_WIDTH + 2;
-            for (row, text) in [(0, "ПОСЛЕДНИЕ ВЕРСИИ"), (2, "0.2.2"), (6, "0.2.1")]
+            for (row, text) in [(0, "ПОСЛЕДНИЕ ВЕРСИИ"), (2, NEWS[0].0), (6, NEWS[1].0)]
             {
                 let right: String = rows[row].chars().skip(column).collect();
                 assert!(right.contains(text), "width {width}, row {row}: {right}");
@@ -530,8 +530,13 @@ mod tests {
         for (width, height) in [(50, 30), (80, 30), (80, 23), (93, 24)] {
             let rows = header.live_lines_for_size(width, &status, height);
             let text = rows.join("\n");
-            for version in ["0.2.2", "0.2.1"] {
-                assert!(text.contains(version), "{width}x{height}: {text}");
+            if width.saturating_sub(2) < 65 || height < INFO_PANEL_ROWS + 11 {
+                assert!(text.contains("gitcode"), "{width}x{height}: {text}");
+                assert!(!text.contains("КОМАНДЫ"), "{width}x{height}: {text}");
+            } else {
+                for (version, _) in NEWS {
+                    assert!(text.contains(version), "{width}x{height}: {text}");
+                }
             }
             assert!(rows.len() + 6 <= height);
         }
@@ -591,7 +596,12 @@ mod style_tests {
                     assert!(!row.ends_with(['╮', '╯', '│']));
                 }
                 assert!(rows.iter().all(|row| !plain(row).contains('│')));
-                assert!(rows.iter().any(|row| plain(row).contains("0.2.1")));
+                if width.saturating_sub(2) >= 65 {
+                    assert!(rows.iter().any(|row| plain(row).contains(NEWS[0].0)));
+                } else {
+                    assert!(rows.iter().any(|row| plain(row).contains("0.1.0")));
+                    assert!(!rows.join("\n").contains("КОМАНДЫ"));
+                }
                 assert!(!rows.join("\n").contains("0.2.0"));
                 assert!(!rows.iter().any(|row| row.contains("[DEFAULT]")));
             }

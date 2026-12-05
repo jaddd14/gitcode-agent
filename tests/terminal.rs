@@ -221,7 +221,6 @@ fn header_plain_snapshot_news_spacing_and_pixel_geometry() {
     };
     assert_eq!(lines.iter().filter(|line| line.contains(bullet)).count(), 2);
     assert!(lines.iter().any(|line| line.contains("ПОСЛЕДНИЕ ВЕРСИИ")));
-    assert!(lines.iter().any(|line| line.contains("0.2.2")));
     assert!(lines.iter().all(|line| !line.contains('│')));
     assert!(lines
         .iter()

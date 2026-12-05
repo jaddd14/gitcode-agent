@@ -197,11 +197,26 @@ fn busy_activity_and_retry_notice_render_above_prompt_box() {
         ..Status::default()
     };
     let frame = Frame::input(&editor, &status, 80, 24);
+    // The notice takes the activity row instead of stacking below it.
     assert!(frame.lines[0].starts_with('▲'));
+    assert!(frame.lines[0].contains("Лимит запросов. Повтор через 4с"));
     assert!(frame.lines[1].is_empty());
-    assert!(frame.lines[2].contains("Думаю… (9с · ↓ 1.4k токенов)"));
+    assert!(!frame.lines.iter().any(|l| l.contains("Думаю")));
     assert!(!frame.lines.iter().any(|l| l.contains("В очереди")));
     assert!(frame.lines.iter().all(|l| l.width() <= 80));
+
+    // Once the reconnect succeeds the row returns with the same counters.
+    let restored = Frame::input(
+        &editor,
+        &Status {
+            retry_notice: None,
+            ..status.clone()
+        },
+        80,
+        24,
+    );
+    assert_eq!(restored.lines.len(), frame.lines.len());
+    assert!(restored.lines[0].contains("Думаю… (9с · ↓ 1.4k токенов)"));
 }
 
 #[test]
