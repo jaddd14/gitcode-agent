@@ -1521,10 +1521,17 @@ fn record_background_child(
             usage.reasoning_tokens += child.usage.reasoning_tokens;
             usage.estimated |= child.usage.estimated;
             request_usage.extend(child.request_usage);
-            format!("[Background subagent {id} completed]\n{}", child.text)
+            format!(
+                "<background-result kind=\"subagent\" id=\"{id}\" status=\"completed\">\n{}\n</background-result>",
+                child.text
+            )
         }
-        Ok((id, Err(error))) => format!("[Background subagent {id} failed] {error}"),
-        Err(error) => format!("[Background subagent task failed] {error}"),
+        Ok((id, Err(error))) => format!(
+            "<background-result kind=\"subagent\" id=\"{id}\" status=\"failed\">\n{error}\n</background-result>"
+        ),
+        Err(error) => format!(
+            "<background-result kind=\"subagent\" status=\"failed\">\n{error}\n</background-result>"
+        ),
     };
     messages.push(Message::text(Role::User, text));
 }
@@ -1551,7 +1558,7 @@ fn deliver_background(
             "finished".to_string()
         };
         let mut note = format!(
-            "[Background task {} finished: {status}]\n$ {}\n{}",
+            "<background-result job=\"{}\" status=\"{status}\">\n$ {}\n{}\n</background-result>",
             job.label, job.command, job.output
         );
         if note.len() > 20_000 {

@@ -398,6 +398,7 @@ fn paint(
     stream: &mut super::markdown::Markdown,
     stream_started: &mut bool,
     tool_running: bool,
+    tool_rows: &[String],
     approval: Option<&super::approval_picker::Pending>,
     mode: ColorMode,
 ) -> io::Result<()> {
@@ -474,7 +475,14 @@ fn paint(
     let count = rendered.len();
     let gap = usize::from(status.busy && (count > 0 || *stream_started || tool_running));
     let mut prefix = rendered;
-    if gap > 0 {
+    // Consecutive tool calls stay in one live tree below the streamed prose and
+    // are committed to scrollback once, instead of one block per call.
+    if !tool_rows.is_empty() {
+        if gap > 0 && !prefix.is_empty() {
+            prefix.push(String::new());
+        }
+        prefix.extend(tool_rows.iter().cloned());
+    } else if gap > 0 {
         prefix.push(String::new());
     }
     prefix.extend(queued_rows);
@@ -521,6 +529,84 @@ fn action(event: Event, editor: &mut Editor, renderer: &mut Renderer<io::Stdout>
         }
     }
     result
+}
+
+/// A machine-originated note injected after a background job or subagent ends.
+///
+/// These notes are user-role messages on the wire (the protocols require it),
+/// but they must never look like the operator typed them, so the transcript
+/// renders them as a compact receipt instead of a chat bubble.
+struct BackgroundNote {
+    label: String,
+    status: String,
+    body: String,
+}
+
+fn parse_background(text: &str) -> Option<BackgroundNote> {
+    let rest = text.trim_start().strip_prefix("<background-result")?;
+    let end = rest.find('>')?;
+    let attrs = &rest[..end];
+    let body = rest[end + 1..]
+        .trim_end()
+        .strip_suffix("</background-result>")
+        .unwrap_or(&rest[end + 1..])
+        .trim_end();
+    let attr = |name: &str| {
+        let key = format!("{name}=\"");
+        attrs
+            .split_once(&key)
+            .and_then(|(_, tail)| tail.split('"').next())
+            .map(str::to_owned)
+    };
+    Some(BackgroundNote {
+        label: attr("job")
+            .or_else(|| attr("id"))
+            .unwrap_or_else(|| "фон".into()),
+        status: attr("status").unwrap_or_else(|| "finished".into()),
+        body: body.to_owned(),
+    })
+}
+
+/// One receipt line, plus a short tail only when the job failed.
+fn format_background_rows(
+    label: &str,
+    status: &str,
+    body: &str,
+    width: usize,
+    theme: &Theme,
+    mode: ColorMode,
+) -> Vec<String> {
+    let glyphs = widgets::Glyphs::detect();
+    let failed = status.contains("failed")
+        || status.contains("timed out")
+        || (status.contains("exit ") && !status.contains("exit 0"));
+    let mark = if glyphs.ascii { "|-" } else { "↳" };
+    let head = format!("  {mark} {label} · {status}");
+    let mut raw = vec![head];
+    if failed {
+        for line in body.lines().filter(|line| !line.trim().is_empty()).take(3) {
+            raw.push(format!("     {line}"));
+        }
+    }
+    let mut rows = Vec::new();
+    for row in raw {
+        rows.push(widgets::fit(&row, width.saturating_sub(1).max(1)));
+    }
+    if mode == ColorMode::None {
+        return rows;
+    }
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let color = if failed {
+                theme::foreground(theme.error, mode)
+            } else {
+                theme::foreground(theme.placeholder, mode)
+            };
+            let _ = index;
+            format!("{color}{row}{}", theme::reset(mode))
+        })
+        .collect()
 }
 
 fn format_user_turn(prompt: &str, width: usize, theme: &Theme, mode: ColorMode) -> Vec<String> {
@@ -715,6 +801,25 @@ fn style_tool_rows(
         .collect()
 }
 
+/// Commit a finished run of tool calls to scrollback exactly once.
+fn commit_tool_steps(
+    renderer: &mut Renderer<io::Stdout>,
+    steps: &mut Vec<super::tool_card::Step>,
+    theme: &Theme,
+    mode: ColorMode,
+) -> io::Result<()> {
+    if steps.is_empty() {
+        return Ok(());
+    }
+    let width = renderer.size().0.saturating_sub(1).max(20);
+    let rows = super::tool_card::tree(steps, width);
+    steps.clear();
+    if rows.is_empty() {
+        return Ok(());
+    }
+    renderer.finalize_styled(&style_tool_rows(&rows, false, false, theme, mode))
+}
+
 fn completed_tool_rows(
     name: &str,
     output: &str,
@@ -756,7 +861,20 @@ fn replay_rows(messages: &[Message], width: usize, theme: &Theme, mode: ColorMod
         for content in &message.content {
             match content {
                 Content::Text { text } => match message.role {
-                    Role::User => rows.extend(format_user_turn(text, width, theme, mode)),
+                    Role::User => {
+                        if let Some(note) = parse_background(text) {
+                            rows.extend(format_background_rows(
+                                &note.label,
+                                &note.status,
+                                &note.body,
+                                width,
+                                theme,
+                                mode,
+                            ));
+                        } else {
+                            rows.extend(format_user_turn(text, width, theme, mode));
+                        }
+                    }
                     Role::Assistant => {
                         let mut markdown = super::markdown::Markdown::new();
                         markdown.push(text);
@@ -1292,6 +1410,7 @@ pub async fn run(agent: &mut Agent, options: Options<'_>) -> io::Result<()> {
             &mut super::markdown::Markdown::new(),
             &mut false,
             false,
+            &[],
             None,
             mode,
         )?;
@@ -2107,6 +2226,7 @@ pub async fn run(agent: &mut Agent, options: Options<'_>) -> io::Result<()> {
                 let mut stream = super::markdown::Markdown::new();
                 let mut stream_started = false;
                 let mut running_tools = 0usize;
+                let mut tool_steps: Vec<super::tool_card::Step> = Vec::new();
                 let mut response_chunk = String::new();
                 let mut committed_response_text = false;
                 let mut dirty = true;
@@ -2245,6 +2365,9 @@ pub async fn run(agent: &mut Agent, options: Options<'_>) -> io::Result<()> {
                                 Some(Progress::TextDelta { text }) => {
                                     retry_deadline = None;
                                     status.retry_notice = None;
+                                    // Prose resumes the conversation: settle the tool
+                                    // tree before the next text block starts.
+                                    commit_tool_steps(&mut renderer, &mut tool_steps, &Theme::default(), mode)?;
                                     response_chunk.push_str(&text);
                                     stream.push(&text);
                                     live_context.add_bytes(text.len(), &mut status);
@@ -2282,18 +2405,26 @@ pub async fn run(agent: &mut Agent, options: Options<'_>) -> io::Result<()> {
                                         stream_started = false;
                                         committed_response_text = true;
                                     }
-                                    let rows = super::tool_card::started(
-                                        &name,
-                                        &input,
-                                        renderer.size().0.saturating_sub(1).max(20),
-                                    );
-                                    renderer.finalize_styled(&style_tool_rows(&rows, true, false, &Theme::default(), mode))?;
+                                    let mut step = super::tool_card::Step::new(&name, &input);
+                                    step.running = true;
+                                    tool_steps.push(step);
                                 }
                                 Some(Progress::ToolFinished { name, output, is_error, duration_ms, .. }) => {
                                     live_context.add_bytes(output.len(), &mut status);
                                     running_tools = running_tools.saturating_sub(1);
-                                    let rows = completed_tool_rows(&name, &output, is_error, duration_ms, renderer.size().0, &Theme::default(), mode);
-                                    renderer.finalize_styled(&rows)?;
+                                    match tool_steps
+                                        .iter_mut()
+                                        .rev()
+                                        .find(|step| step.running && step.name == name)
+                                    {
+                                        Some(step) => step.finish(&output, is_error, duration_ms),
+                                        None => {
+                                            let mut step =
+                                                super::tool_card::Step::new(&name, &serde_json::Value::Null);
+                                            step.finish(&output, is_error, duration_ms);
+                                            tool_steps.push(step);
+                                        }
+                                    }
                                     status.toast = None;
                                     // Completed steps reach the journal mid-turn so a reopened
                                     // session already shows them; the streaming tail stays in memory.
@@ -2358,16 +2489,20 @@ pub async fn run(agent: &mut Agent, options: Options<'_>) -> io::Result<()> {
                                         stream_started = false;
                                         committed_response_text = true;
                                     }
-                                    let rows = completed_tool_rows(
-                                        "Bash",
-                                        &format!("{label} finished\n{output}"),
-                                        is_error,
-                                        duration_ms,
+                                    let took = format!("{:.1}с", duration_ms as f64 / 1000.0);
+                                    let status = if is_error {
+                                        format!("failed · {took}")
+                                    } else {
+                                        format!("finished · {took}")
+                                    };
+                                    renderer.finalize_styled(&format_background_rows(
+                                        &label,
+                                        &status,
+                                        &output,
                                         renderer.size().0,
                                         &Theme::default(),
                                         mode,
-                                    );
-                                    renderer.finalize_styled(&rows)?;
+                                    ))?;
                                 }
                                 Some(Progress::Usage { usage }) => {
                                     live_usage.snapshot(usage);
@@ -2450,6 +2585,7 @@ pub async fn run(agent: &mut Agent, options: Options<'_>) -> io::Result<()> {
                                         ))?;
                                     }
                                     if running_tools > 0 { renderer.finalize("")?; }
+                                    commit_tool_steps(&mut renderer, &mut tool_steps, &Theme::default(), mode)?;
                                     while let Ok(event) = progress.try_recv() {
                                         if let Progress::SteeringApplied { messages: entries } = event {
                                             for entry in &entries {
@@ -2547,13 +2683,22 @@ pub async fn run(agent: &mut Agent, options: Options<'_>) -> io::Result<()> {
                                 let (width, height) = renderer.size();
                                 renderer.paint_styled(&pending.frame(width.saturating_sub(1), height.saturating_sub(1).max(1), mode))?;
                             } else {
-                                paint(&mut renderer, &editor, &status, &mut stream, &mut stream_started, running_tools > 0, approval.as_ref(), mode)?;
+                                let (tw, _) = renderer.size();
+                                let live_tool_rows = style_tool_rows(
+                                    &super::tool_card::tree(&tool_steps, tw.saturating_sub(2).max(20)),
+                                    true,
+                                    false,
+                                    &Theme::default(),
+                                    mode,
+                                );
+                                paint(&mut renderer, &editor, &status, &mut stream, &mut stream_started, running_tools > 0, &live_tool_rows, approval.as_ref(), mode)?;
                             }
                             dirty = false;
                         }
                     }
                 }
                 drop(run);
+                commit_tool_steps(&mut renderer, &mut tool_steps, &Theme::default(), mode)?;
                 if let Some(interrupted) = recovery {
                     let recovered = if interrupted {
                         checkpoint.interrupted(&response_chunk)
@@ -2757,4 +2902,54 @@ fn background_count(handles: &std::sync::Mutex<Vec<tokio::task::AbortHandle>>) -
     let mut handles = handles.lock().unwrap_or_else(|e| e.into_inner());
     handles.retain(|handle| !handle.is_finished());
     handles.len()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod background_note_tests {
+    use super::*;
+
+    const NOTE: &str = "<background-result job=\"cargo-build-1\" status=\"exit 0\">\n$ cargo build\nok\n</background-result>";
+
+    #[test]
+    fn background_results_are_not_rendered_as_operator_messages() {
+        let note = parse_background(NOTE).unwrap();
+        assert_eq!(note.label, "cargo-build-1");
+        assert_eq!(note.status, "exit 0");
+        assert!(note.body.contains("cargo build"));
+        assert!(!note.body.contains("background-result"));
+
+        let rows = format_background_rows(
+            &note.label,
+            &note.status,
+            &note.body,
+            80,
+            &Theme::default(),
+            ColorMode::None,
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains("cargo-build-1"));
+        assert!(!rows[0].contains('›'));
+        assert!(!rows[0].contains("ok"));
+    }
+
+    #[test]
+    fn failed_background_results_keep_a_short_tail_and_plain_chat_is_unaffected() {
+        let note = parse_background(
+            "<background-result job=\"job-2\" status=\"exit 7\">\n$ make\nboom\nsecond\nthird\nfourth\n</background-result>",
+        )
+        .unwrap();
+        let rows = format_background_rows(
+            &note.label,
+            &note.status,
+            &note.body,
+            80,
+            &Theme::default(),
+            ColorMode::None,
+        );
+        assert!(rows.len() <= 4, "{rows:?}");
+        assert!(rows[0].contains("job-2"));
+        assert!(parse_background("привет").is_none());
+        assert!(parse_background("[Background task job-1 finished: exit 0]").is_none());
+    }
 }

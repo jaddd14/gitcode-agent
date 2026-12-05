@@ -2,6 +2,25 @@
 
 All notable changes are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.9]
+
+### Added
+
+- Consecutive tool calls render as one compact tree: a single line per step with its result summary, committed to scrollback once instead of a block per call.
+- Background jobs and subagents report through a marked `<background-result>` note and a compact receipt line, so they never look like operator messages.
+- Startup header release notes are read from `CHANGELOG.md` at build time, so the displayed versions can never go stale.
+
+### Changed
+
+- Narrow terminals get a calm brand header with the version and active model instead of a command list and stale release history.
+- The reconnect notice replaces the activity row while retrying, and the row returns with its elapsed time and token counters intact afterwards.
+- Automatic compaction adds hysteresis: after a summary it waits for the conversation to grow by ten percent of the window and keeps a smaller verbatim tail.
+
+### Fixed
+
+- Provider setup no longer pre-fills `https://` into the base URL field; the scheme is added on submit, and the token field stays empty until the operator types.
+- Failed background jobs keep a short output tail instead of a full result block.
+
 ## [0.4.8] - 2026-11-25
 
 ### Fixed

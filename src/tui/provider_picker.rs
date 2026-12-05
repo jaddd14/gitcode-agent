@@ -184,16 +184,37 @@ fn field_frame(
     }
 }
 
+/// Accept a host or a full URL and store an explicit scheme.
+///
+/// The field starts empty; `https://` is added here instead of being pre-filled
+/// into the editor, so the operator never edits template text.
+fn normalize_base_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let with_scheme = if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        trimmed.to_owned()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let rest = with_scheme
+        .strip_prefix("https://")
+        .or_else(|| with_scheme.strip_prefix("http://"))?;
+    if rest.starts_with('/') || rest.trim_matches('/').is_empty() {
+        return None;
+    }
+    let normalized = with_scheme.trim_end_matches('/').to_owned();
+    (!normalized.is_empty()).then_some(normalized)
+}
+
 // Bracketed paste must stay a single line and respect the same byte limits as typing.
-fn paste_field(value: &mut String, text: &str, limit: usize, url: bool) {
+fn paste_field(value: &mut String, text: &str, limit: usize) {
     let text = text
         .trim()
         .chars()
         .filter(|c| !c.is_control())
         .collect::<String>();
-    if url && value == "https://" && (text.starts_with("https://") || text.starts_with("http://")) {
-        value.clear();
-    }
     for c in text.chars() {
         if value.len() + c.len_utf8() > limit {
             break;
@@ -249,7 +270,7 @@ async fn read_value(
                 _ => {}
             },
             Some(Ok(Event::Paste(text))) => {
-                paste_field(&mut value, &text, 512, true);
+                paste_field(&mut value, &text, 512);
                 error = None;
             }
             Some(Ok(Event::Resize(w, h))) => renderer.resize(w.into(), h.into()),
@@ -265,16 +286,20 @@ async fn read_secret(
     renderer: &mut Renderer<io::Stdout>,
     events: &mut EventStream,
     title: &str,
-    key_env: &str,
+    _key_env: &str,
 ) -> io::Result<Option<String>> {
     let mut secret = String::new();
     loop {
-        // The mask length is capped so a long token cannot reveal its size.
-        let masked = HIDDEN.repeat(secret.chars().count().clamp(1, 8));
+        // Stay blank until the operator types; the mask must not invent characters.
+        let masked = if secret.is_empty() {
+            String::new()
+        } else {
+            HIDDEN.repeat(secret.chars().count().clamp(1, 8))
+        };
         let (width, _) = renderer.size();
         renderer.paint_styled(&field_frame(
             title,
-            &format!("сохранится в ~/.gitcode/credentials/{key_env}"),
+            "вставь токен · enter — сохранить",
             &masked,
             None,
             width.saturating_sub(1),
@@ -302,7 +327,7 @@ async fn read_secret(
                 }
                 _ => {}
             },
-            Some(Ok(Event::Paste(text))) => paste_field(&mut secret, &text, 8192, false),
+            Some(Ok(Event::Paste(text))) => paste_field(&mut secret, &text, 8192),
             Some(Ok(Event::Resize(w, h))) => renderer.resize(w.into(), h.into()),
             Some(Err(error)) => return Err(error),
             None => return Ok(None),
@@ -379,19 +404,16 @@ pub async fn add_new(
         renderer,
         events,
         "Base URL провайдера",
-        "например https://api.openai.com/v1",
-        "https://",
+        "api.openai.com/v1 · схему добавим сами",
+        "",
     )
     .await?
     else {
         return Ok(None);
     };
-    let base_url = base_url.trim().trim_end_matches('/').to_owned();
-    if !(base_url.starts_with("https://") || base_url.starts_with("http://"))
-        || base_url.len() > 512
-    {
+    let Some(base_url) = normalize_base_url(&base_url) else {
         return Ok(None);
-    }
+    };
     let Some(auth) = pick_auth(renderer, events).await? else {
         return Ok(None);
     };
@@ -508,15 +530,35 @@ mod tests {
 
     #[test]
     fn paste_url_and_secret_are_single_line_and_bounded() {
-        let mut url = "https://".to_string();
-        paste_field(&mut url, "https://example.com/v1\n", 512, true);
+        let mut url = String::new();
+        paste_field(&mut url, "https://example.com/v1\n", 512);
         assert_eq!(url, "https://example.com/v1");
         let mut secret = String::new();
-        paste_field(&mut secret, "token\n\x1b[31m", 8192, false);
+        paste_field(&mut secret, "token\n\x1b[31m", 8192);
         assert_eq!(secret, "token[31m");
         let mut limited = String::new();
-        paste_field(&mut limited, "яяя", 5, false);
+        paste_field(&mut limited, "яяя", 5);
         assert_eq!(limited, "яя");
+    }
+
+    #[test]
+    fn base_url_gets_a_scheme_without_being_prefilled() {
+        assert_eq!(
+            normalize_base_url("api.openai.com/v1"),
+            Some("https://api.openai.com/v1".into())
+        );
+        assert_eq!(
+            normalize_base_url("  https://api.openai.com/v1/  "),
+            Some("https://api.openai.com/v1".into())
+        );
+        assert_eq!(
+            normalize_base_url("http://localhost:8080/v1"),
+            Some("http://localhost:8080/v1".into())
+        );
+        assert_eq!(normalize_base_url(""), None);
+        assert_eq!(normalize_base_url("https://"), None);
+        assert_eq!(normalize_base_url("https:///v1"), None);
+        assert_eq!(normalize_base_url("api openai com"), None);
     }
 
     #[test]
