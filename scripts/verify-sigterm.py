@@ -114,6 +114,8 @@ def main():
             self.wfile.write(payload)
 
     with tempfile.TemporaryDirectory(prefix="gitcode-sigterm-") as root:
+        # macOS can spell the temporary directory through /var -> /private/var.
+        root = str(Path(root).resolve())
         home, project = [Path(root) / name for name in ("home", "project")]
         home.mkdir(mode=0o700)
         project.mkdir()
