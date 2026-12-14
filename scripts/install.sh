@@ -9,9 +9,9 @@ install_dir=${GITCODE_INSTALL_DIR:-${HOME:?HOME is required}/.local/bin}
 fail() { printf 'Ошибка установки: %s\n' "$*" >&2; exit 1; }
 command -v curl >/dev/null 2>&1 || fail 'Требуется curl.'
 command -v tar >/dev/null 2>&1 || fail 'Требуется tar.'
-case $(uname -s) in Linux) os=unknown-linux-gnu;; Darwin) os=apple-darwin;; *) fail 'Поддерживаются Linux и macOS.';; esac
+case $(uname -s) in Linux) ;; *) fail 'Этот установщик поддерживает только Linux.';; esac
 case $(uname -m) in x86_64|amd64) arch=x86_64;; aarch64|arm64) arch=aarch64;; *) fail 'Неподдерживаемая архитектура.';; esac
-target=$arch-$os
+target=$arch-unknown-linux-gnu
 version=${GITCODE_VERSION:-}
 version=${version#v}
 valid_version() { case "$1" in ''|*[!0-9A-Za-z.+-]*|[!0-9]*) return 1;; esac; }
@@ -27,7 +27,7 @@ fetch() {
     case "$1" in https://*|http://127.0.0.1:*|http://localhost:*) ;; *) return 1;; esac
     curl --fail --silent --show-error --location --proto '=https,http' --proto-redir '=https' --connect-timeout 10 --max-time 180 --retry 2 "$1" -o "$2"
 }
-# Parse JSON without requiring Python, jq, or a non-default macOS runtime.
+# Parse JSON without extra runtime dependencies such as Python or jq.
 # Emits dotted paths and string values, rejecting ambiguous keys/escapes.
 json_value() {
     awk -v wanted="$2" '

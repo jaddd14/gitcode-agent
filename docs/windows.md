@@ -1,6 +1,6 @@
 # Native Windows port
 
-Native Linux/macOS/Windows CI and all three installer smoke jobs passed [run 42580738915](https://github.com/jaddd14/gitcode-agent/actions/runs/42580738915) on `a5621f6`. Release 0.3.0 is published; checks for later commits are separate. Headless CI validates shell/process/CLI and installer behavior, not interactive clipboard or desktop toast display; those GUI paths remain explicitly unvalidated.
+GitCode 5.0.0 ships a Windows x64 build alongside the Linux builds. Windows ARM64 can use the x64 build through emulation. Native Windows CI checks shell, process, CLI, disconnect recovery and installer behavior; it does not validate interactive clipboard or desktop toast display.
 
 ## Requirements and shells
 
@@ -42,7 +42,7 @@ Child shells use kill-on-close Job Objects for process-tree ownership. Native ca
 
 ## Installation and update
 
-The intended per-user install directory is `%LOCALAPPDATA%\Programs\gitcode\bin`; no administrator rights are needed. Installers verify archive SHA256 before replacement. `GITCODE_INSTALL_DIR` overrides the destination and `GITCODE_VERSION` pins a release. Until a Windows release and its installer CI are green, build artifacts are development builds, not a supported published installer.
+The intended per-user install directory is `%LOCALAPPDATA%\Programs\gitcode\bin`; no administrator rights are needed. Installers verify archive SHA256 before replacement. `GITCODE_INSTALL_DIR` overrides the destination and `GITCODE_VERSION` pins a release. Only published archives that pass native Windows CI and installer checks are supported release binaries.
 
 After installation, open a new terminal if PATH has not refreshed. Run `gitcode --version` to see both version and source revision. Use `gitcode update` for a checksum-verified update. Windows updates preserve the previous executable as `.old`, which is cleaned up on the next start.
 

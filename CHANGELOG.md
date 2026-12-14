@@ -4,6 +4,10 @@ All notable changes are documented here. This project follows [Keep a Changelog]
 
 ## [5.0.0] - 2026-12-14
 
+### Platform support
+
+- This release ships for Linux x86-64 and ARM64, and Windows x64 (also usable on Windows ARM64 through x64 emulation). macOS builds and automatic updates are not available for 5.0.0.
+
 ### Terminal polish
 
 - Place one quiet mixed tool receipt before the related response. Keep full commands and results in the expandable transcript; show elapsed time after completed responses.
