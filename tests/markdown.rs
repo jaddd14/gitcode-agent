@@ -1,11 +1,10 @@
 //! Streaming Markdown contract and terminal-safety regression tests.
 #![allow(clippy::unwrap_used)]
 
-// Keep this feature isolated until the application exports the M5 module.
-#[path = "../src/tui/markdown.rs"]
-mod markdown;
-use gitcode::theme;
-use markdown::{Kind, Markdown};
+use gitcode::{
+    theme,
+    tui::markdown::{self, Kind, Markdown},
+};
 use theme::{ColorMode, Theme};
 use unicode_width::UnicodeWidthStr;
 
@@ -111,18 +110,18 @@ fn fences_are_literal_and_require_matching_marker_and_length() {
     assert_eq!(
         plain(&parser, 80),
         [
-            "rust",
-            "# literal [x](y)",
-            "```",
-            "~~~~",
+            "│ rust",
+            "│ # literal [x](y)",
+            "│ ```",
+            "│ ~~~~",
             "",
-            "text",
-            "- still code",
+            "│ text",
+            "│ - still code",
             "",
             "end"
         ]
     );
-    assert_eq!(plain(&parse("```\n  x\t y"), 80), ["", "  x     y"]);
+    assert_eq!(plain(&parse("```\n  x\t y"), 80), ["", "│   x     y"]);
 }
 
 #[test]
@@ -179,15 +178,24 @@ fn tables_close_borders_with_no_body_and_when_columns_must_stack() {
 fn emphasis_is_styled_and_plain_text_has_no_markers() {
     let parser =
         parse("# Заголовок\nОбычный **жирный** и *курсив*, `код` и [ссылка](https://example.org).");
-    let rows = parser.render(100, &Theme::default(), ColorMode::TrueColor);
-    assert!(rows[0].contains("\x1b[1mЗаголовок"));
-    assert!(rows[1].contains("\x1b[1mжирный"));
-    assert!(rows[1].contains(&format!(
-        "{}курсив",
-        gitcode::theme::foreground(Theme::default().rose_soft, ColorMode::TrueColor)
+    let theme = Theme::default();
+    let chrome = theme.transcript_chrome();
+    let mode = ColorMode::TrueColor;
+    let rows = parser.render(100, &theme, mode);
+    assert!(rows[0].contains(&format!(
+        "{}\x1b[1mЗаголовок",
+        theme::foreground(chrome.accent, mode)
     )));
+    assert!(rows[1].contains(&format!(
+        "{}\x1b[1mжирный",
+        theme::foreground(chrome.text, mode)
+    )));
+    assert!(rows[1].contains(&format!("{}курсив", theme::foreground(chrome.muted, mode))));
     assert!(!rows[1].contains("\x1b[3m"));
-    assert!(rows[1].contains("\x1b[4mссылка"));
+    assert!(rows[1].contains(&format!(
+        "{}\x1b[4mссылка",
+        theme::foreground(chrome.accent, mode)
+    )));
     assert!(!plain(&parser, 100).join("\n").contains("**"));
 }
 
@@ -287,6 +295,10 @@ fn prose_wraps_words_without_splitting_them_unless_too_long() {
         ["один ", "длинноес", "лово"]
     );
     assert_eq!(plain(&parse("привет мир"), 8), ["привет ", "мир"]);
+    // When the preceding word exactly fills a row, its separator must not
+    // become an apparent indentation on the continuation.
+    assert_eq!(plain(&parse("точно ещё"), 5), ["точно", "ещё"]);
+    assert_eq!(markdown::wrap_words("точно ещё", 5), ["точно", "ещё"]);
 }
 
 #[test]
@@ -463,25 +475,25 @@ fn tables_fit_content_and_keep_columns_aligned_across_streaming_and_resize() {
 }
 
 #[test]
-fn prose_uses_terminal_foreground_while_accent_colors_are_preserved() {
+fn prose_uses_neutral_transcript_foreground_and_accent_for_links() {
     let parser = parse("обычный **жирный** [ссылка](https://example.org)");
     let theme = Theme::default();
+    let chrome = theme.transcript_chrome();
     for mode in [
         ColorMode::TrueColor,
         ColorMode::Indexed256,
         ColorMode::Ansi16,
     ] {
         let row = parser.render(100, &theme, mode).join("\n");
-        assert!(row.contains("\x1b[39mобычный"));
-        assert!(row.contains(&format!(
-            "{}\x1b[1mжирный",
-            theme::foreground(theme.rose, mode)
-        )));
-        assert!(row.contains(&theme::foreground(theme.rose, mode)));
-        assert!(!row.contains(&theme::foreground(theme.text, mode)));
+        let body = theme::foreground(chrome.text, mode);
+        let accent = theme::foreground(chrome.accent, mode);
+        assert!(row.starts_with(&format!("{body}обычный")));
+        assert!(row.contains(&format!("{body}\x1b[1mжирный")));
+        assert!(row.contains(&format!("{accent}\x1b[4mссылка")));
+        assert!(!row.contains(&theme::background(chrome.surface, mode)));
     }
     let plain = parser.render(100, &theme, ColorMode::None).join("\n");
-    assert!(!plain.contains('\x1b'));
+    assert_eq!(plain, "обычный жирный ссылка (https://example.org)");
 }
 
 #[test]
@@ -495,4 +507,167 @@ fn runs_of_blank_source_lines_render_as_one_separator() {
             .any(|pair| pair[0].is_empty() && pair[1].is_empty()),
         "{rows:?}"
     );
+}
+
+#[test]
+fn section_headings_are_spaced_and_have_distinct_hierarchy() {
+    let source =
+        "Первая строка.\n## Основной `cargo` **шаг** ##\n### Детали\nТекст.\n\n## Следующий";
+    let parser = parse(source);
+    assert_eq!(
+        plain(&parser, 70),
+        [
+            "Первая строка.",
+            "",
+            "Основной cargo шаг",
+            "Детали",
+            "Текст.",
+            "",
+            "Следующий",
+        ]
+    );
+    for preset in [theme::RosePreset::Rose, theme::RosePreset::Black] {
+        let theme = Theme::from_choice(theme::ThemeChoice {
+            preset,
+            white: theme::WhiteMode::Pure,
+        });
+        let mode = ColorMode::TrueColor;
+        let rows = parser.render(70, &theme, mode);
+        let chrome = theme.transcript_chrome();
+        let primary = theme::foreground(chrome.accent, mode);
+        let inline_code = theme::foreground(chrome.muted, mode);
+        let secondary = theme::foreground(chrome.text, mode);
+        assert!(rows[2].contains(&format!("{primary}\x1b[1mОсновной ")));
+        assert!(rows[2].contains(&format!("{inline_code}\x1b[1mcargo")));
+        assert!(rows[3].starts_with(&format!("{secondary}\x1b[1mДетали")));
+        assert!(!rows[2].contains(&theme::foreground(theme.ok, mode)));
+        assert!(!rows.join("").contains("\x1b[48;"));
+    }
+}
+
+#[test]
+fn wide_prose_has_a_reading_measure_without_squeezing_code_or_normal_panes() {
+    let prose = "проверяем вывод ".repeat(26);
+    let code = format!("{}`literal`", "x".repeat(145));
+    let parser = parse(&format!("{prose}\n\n```sh\n{code}\n```"));
+    for width in [24, 72, 150, 200] {
+        let rows = plain(&parser, width);
+        assert!(rows
+            .iter()
+            .all(|row| UnicodeWidthStr::width(row.as_str()) <= width));
+        let prose_rows = rows.iter().take_while(|row| !row.is_empty());
+        let lengths = prose_rows
+            .map(|row| UnicodeWidthStr::width(row.as_str()))
+            .collect::<Vec<_>>();
+        let max_length = *lengths.iter().max().unwrap();
+        if width >= 150 {
+            assert!(max_length > 100 && max_length <= 124, "{lengths:?}");
+        } else {
+            assert!(max_length + 12 >= width, "{lengths:?}");
+        }
+        if width == 200 {
+            assert!(rows.iter().any(|row| row == &format!("│ {code}")));
+        }
+    }
+}
+
+#[test]
+fn cramped_lists_keep_the_marker_and_fenced_code_keeps_its_literal_indent() {
+    let rows = plain(&parse("        - длинный элемент списка"), 13);
+    assert!(rows[0].starts_with("   • "), "{rows:?}");
+    assert!(rows[1..].iter().all(|row| row.starts_with("     ")));
+    let rows = plain(&parse("123456789. длинный элемент"), 9);
+    assert!(rows[0].starts_with("• "), "{rows:?}");
+
+    let source = "```sh\n    echo 世界 и `литерал`\n```";
+    let parser = parse(source);
+    let narrow = plain(&parser, 12);
+    assert_eq!(narrow[0], "│ sh");
+    assert!(narrow[1].starts_with("│     echo"), "{narrow:?}");
+    assert!(narrow[2..narrow.len() - 1]
+        .iter()
+        .all(|row| row.starts_with("│ ")));
+    let without_gutter = plain(&parser, 6);
+    assert_eq!(without_gutter[0], "sh");
+    assert!(without_gutter.iter().all(|row| !row.contains('│')));
+    assert!(without_gutter
+        .iter()
+        .all(|row| UnicodeWidthStr::width(row.as_str()) <= 6));
+}
+
+#[test]
+fn styled_prose_spacing_and_wrapping_are_stable_as_tokens_arrive() {
+    let prose = "проверяем **объём** и `cargo test` ".repeat(34);
+    let source = format!("{prose}\n## Новая секция\n- Пункт списка\n### Детали\n```sh\n    echo 'готово'\n```\nДалее.");
+    let theme = Theme::from_choice(theme::ThemeChoice {
+        preset: theme::RosePreset::Black,
+        white: theme::WhiteMode::Pure,
+    });
+    let mode = ColorMode::TrueColor;
+    for width in [36, 160] {
+        let expected = parse(&source).render(width, &theme, mode);
+        let mut parser = Markdown::new();
+        let mut actual = vec![];
+        for chunk in source.split_inclusive(char::is_whitespace) {
+            parser.push(chunk);
+            actual.extend(parser.drain_stable(width, &theme, mode, 3));
+        }
+        parser.finish();
+        actual.extend(parser.render(width, &theme, mode));
+        assert_eq!(actual, expected, "width {width}");
+    }
+}
+
+#[test]
+fn inline_code_survives_emphasis_with_separate_spans_and_bounded_rows() {
+    use markdown::Role;
+    let quote = parse("> **Задача повторяется из-за `retries = 3`.**");
+    let spans = quote.lines()[0]
+        .spans
+        .iter()
+        .map(|span| (span.role, span.text.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        spans,
+        [
+            (Role::Bold, "Задача повторяется из-за "),
+            (Role::Code, "retries = 3"),
+            (Role::Bold, "."),
+        ]
+    );
+    let theme = Theme::default();
+    for width in [10, 17, 22] {
+        let rows = plain(&quote, width);
+        assert!(rows
+            .iter()
+            .all(|row| UnicodeWidthStr::width(row.as_str()) <= width));
+        assert!(!rows.join("").contains(['`', '*']));
+    }
+    let width = 22;
+    assert!(plain(&quote, width).join(" ").contains("retries = 3."));
+    let styled = quote.render(width, &theme, ColorMode::TrueColor).join("\n");
+    assert!(styled.contains(&format!(
+        "{}\x1b[1mretries = 3",
+        theme::foreground(theme.transcript_chrome().muted, ColorMode::TrueColor)
+    )));
+    assert!(styled.contains(&format!(
+        "{}\x1b[1mЗадача",
+        theme::foreground(theme.transcript_chrome().text, ColorMode::TrueColor)
+    )));
+    assert_eq!(
+        plain(&parse("**literal `left**right` fine.**"), 70),
+        ["literal left**right fine."]
+    );
+
+    let text = "**Задача повторяется из-за `retries = 3`.** ".repeat(20);
+    let expected = parse(&text).render(width, &theme, ColorMode::TrueColor);
+    let mut stream = Markdown::new();
+    let mut actual = Vec::new();
+    for token in text.split_inclusive(' ') {
+        stream.push(token);
+        actual.extend(stream.drain_stable(width, &theme, ColorMode::TrueColor, 3));
+    }
+    stream.finish();
+    actual.extend(stream.render(width, &theme, ColorMode::TrueColor));
+    assert_eq!(actual, expected);
 }

@@ -146,6 +146,79 @@ async fn replay(extra_length: usize, trailing: &str) {
 }
 
 #[tokio::test]
+async fn a_retry_announces_reconnection_and_publishes_only_validated_text() {
+    use gitcode::{
+        agent::{context::Compaction, Agent},
+        perm::{Engine, Mode},
+        provider::canonical::Content,
+        tools::Tools,
+    };
+    let project = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        respond(&mut socket, &prefix("discard this draft"), 0).await;
+        drop(socket);
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        let body = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"validated last chunk\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        respond(&mut socket, body, 0).await;
+    });
+    let mut agent = Agent {
+        client: client(address),
+        tools: Tools::new(Engine::new(project.path(), Mode::Default).unwrap()),
+        model: "fixture".into(),
+        system: "test".into(),
+        max_turns: 2,
+        max_tokens: 128,
+        compaction: Compaction::new(200_000, 0.9),
+    };
+    let (progress, mut events) = mpsc::channel(32);
+    let outcome = agent
+        .run(request().messages, Some(&progress))
+        .await
+        .unwrap();
+    drop(progress);
+    let mut phases = Vec::new();
+    while let Some(event) = events.recv().await {
+        match event {
+            Event::TextDelta { text } => phases.push(text),
+            Event::RetryNotice { .. } => phases.push("retry".into()),
+            Event::ConnectionRestored => phases.push("connected".into()),
+            Event::ResponseCommitted {
+                text,
+                tool_calls: 0,
+            } => phases.push(text),
+            Event::ToolStarted { .. } => panic!("a draft tool call was executed"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        phases,
+        [
+            "discard this draft",
+            "retry",
+            "connected",
+            "validated last chunk"
+        ]
+    );
+    assert_eq!(outcome.text, "validated last chunk");
+    assert!(
+        matches!(&outcome.messages[1].content[0], Content::Text { text } if text == &outcome.text)
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn missing_terminal_event_retries_without_duplicate_tools_or_progress() {
     replay(0, "").await;
 }

@@ -160,20 +160,81 @@ async fn both_openai_protocols_use_real_http() {
 }
 
 #[test]
-fn responses_incomplete_reasons_are_distinguished_without_accepting_partial_output() {
-    let record = |reason: &str| {
-        Record { event: String::new(), data: serde_json::json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":reason}}}).to_string() }
-    };
+fn responses_output_limit_preserves_text_but_never_releases_tool_calls() {
+    fn record(value: serde_json::Value) -> Record {
+        Record {
+            event: String::new(),
+            data: value.to_string(),
+        }
+    }
+    let mut stream = openai_responses::Stream::default();
+    let added = serde_json::json!({"type":"response.output_item.added","item":{"type":"function_call","id":"item","call_id":"call","name":"Read"}});
+    assert!(stream.accept(record(added)).unwrap().is_empty());
+    let partial =
+        serde_json::json!({"type":"response.output_text.delta","delta":"message preserved"});
     assert_eq!(
-        openai_responses::Stream::default()
-            .accept(record("max_output_tokens"))
-            .unwrap_err(),
-        "Responses output token limit reached"
+        stream.accept(record(partial)).unwrap(),
+        vec![Event::TextDelta {
+            text: "message preserved".into()
+        }]
     );
+    let limited = serde_json::json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":32}}});
+    let result = stream.accept(record(limited)).unwrap();
+    assert!(result
+        .iter()
+        .any(|e| matches!(e, Event::Usage { usage } if usage.output_tokens == 32)));
+    assert!(result
+        .iter()
+        .any(|e| matches!(e, Event::Done { reason } if reason == "max_tokens")));
+    assert!(!result.iter().any(|e| matches!(e, Event::ToolCall { .. })));
+    stream.finish().unwrap();
+
+    let filtered = serde_json::json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}});
     assert_eq!(
         openai_responses::Stream::default()
-            .accept(record("content_filter"))
+            .accept(record(filtered))
             .unwrap_err(),
         "Responses content filtered"
+    );
+}
+
+#[test]
+fn responses_opaque_reasoning_round_trips_as_a_wire_item() {
+    use gitcode::provider::canonical::Content;
+    let item = serde_json::json!({"type":"reasoning","id":"rs_fixture","summary":[],"encrypted_content":"opaque.fixture"});
+    let mut stream = openai_responses::Stream::default();
+    let events = stream
+        .accept(Record {
+            event: String::new(),
+            data: serde_json::json!({"type":"response.output_item.done","item":item}).to_string(),
+        })
+        .unwrap();
+    let [Event::ThinkingComplete {
+        thinking,
+        signature,
+        encrypted_content,
+    }] = events.as_slice()
+    else {
+        panic!("reasoning item was not retained");
+    };
+    let mut request = request();
+    request.messages.push(Message {
+        role: Role::Assistant,
+        content: vec![
+            Content::Thinking {
+                thinking: thinking.clone(),
+                signature: signature.clone(),
+                encrypted_content: encrypted_content.clone(),
+            },
+            Content::Text {
+                text: "prior answer".into(),
+            },
+        ],
+    });
+    let wire = openai_responses::encode(&request).unwrap();
+    assert_eq!(wire["input"][1], item);
+    assert_eq!(
+        wire["input"][2],
+        serde_json::json!({"role":"assistant","content":"prior answer"})
     );
 }

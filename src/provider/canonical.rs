@@ -30,7 +30,7 @@ pub enum Content {
         thinking: String,
         /// Anthropic replay signature.
         signature: Option<String>,
-        /// Responses encrypted reasoning state.
+        /// Opaque provider reasoning state; retained as a complete wire item when available.
         encrypted_content: Option<String>,
     },
     /// Requested tool operation.
@@ -149,6 +149,9 @@ pub enum Event {
         thinking: String,
         /// Opaque provider signature.
         signature: Option<String>,
+        /// Opaque provider-specific reasoning item, never shown as transcript text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypted_content: Option<String>,
     },
     /// Complete validated tool call.
     ToolCall {
@@ -161,13 +164,28 @@ pub enum Event {
     },
     /// A scheduled retry, emitted before waiting for its backoff.
     RetryNotice {
-        /// One-based number of the upcoming request attempt.
+        /// One-based number of the upcoming retry.
         attempt: u32,
-        /// Total request attempts allowed, including the initial attempt.
+        /// Maximum retries allowed, excluding the initial request.
         max_attempts: u32,
         /// Scheduled backoff in milliseconds.
         delay_ms: u64,
     },
+    /// A retry reached a successful HTTP response; the provider is streaming again.
+    ConnectionRestored,
+    /// The final validated text of one provider reply. Replaces its provisional deltas.
+    ResponseCommitted {
+        /// Accepted visible text, excluding earlier replies in the same turn.
+        text: String,
+        /// Validated calls whose execution will follow this reply.
+        tool_calls: usize,
+    },
+    /// Private operator-approved notes were added to a completed request.
+    MemoryLoaded,
+    /// Native notes could not be read; the turn continued without them.
+    MemoryUnavailable,
+    /// All results for the current tool-call batch are stable and ready to journal.
+    ToolBatchCommitted,
     /// Estimated size of the model-facing request after context compaction.
     ContextUsage {
         /// Estimated tokens currently in the prompt, excluding reserved output.

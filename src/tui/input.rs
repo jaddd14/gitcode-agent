@@ -4,6 +4,20 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+/// A mistyped inline login must never reach either command history or the model.
+pub(super) fn is_inline_login(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    words.next() == Some("/login") && words.next().is_some()
+}
+
+pub(super) fn is_memory_command(text: &str) -> bool {
+    text.split_whitespace().next() == Some("/memory")
+}
+
+pub(super) fn is_private_memory_input(text: &str) -> bool {
+    is_memory_command(text) || crate::memory::remember_request(text).is_some()
+}
+
 /// Action consumed by application orchestration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -90,7 +104,7 @@ impl Editor {
     ///
     /// Only a bare command name opens the menu: `/`, `/usa`, or `/usage` while the
     /// name is still being typed. Anything else that merely starts with a slash —
-    /// a pasted path, a multi-line paste, or `команда аргументы` — is an ordinary
+    /// a pasted path, a multi-line paste, or `command args` — is an ordinary
     /// prompt and must not summon a command list.
     pub fn completion_open(&self) -> bool {
         if self.completion_closed {
@@ -288,11 +302,11 @@ impl Editor {
                     self.escaped = false;
                     return Action::Redraw;
                 }
-                Up => {
+                Up if !shift && !alt => {
                     self.completion_selected = selected.saturating_sub(1);
                     return Action::Redraw;
                 }
-                Down => {
+                Down if !shift && !alt => {
                     self.completion_selected = (selected + 1).min(choices.len().saturating_sub(1));
                     return Action::Redraw;
                 }
@@ -359,8 +373,10 @@ impl Editor {
                 if self.text.trim().is_empty() && self.image.is_none() {
                     return Action::None;
                 }
-                let text = std::mem::take(&mut self.text);
-                if !text.is_empty() {
+                let mut text = std::mem::take(&mut self.text);
+                if is_inline_login(&text) {
+                    text = "/login --inline-token-discarded".into();
+                } else if !text.is_empty() && !is_private_memory_input(&text) {
                     self.history.push(text.clone());
                     if self.history.len() > 100 {
                         self.history.remove(0);
@@ -465,7 +481,7 @@ impl Editor {
         if self.image.is_some() {
             display.push('\n');
             display.push_str(crate::i18n::text(
-                crate::i18n::Language::default(),
+                crate::i18n::Language::En,
                 crate::i18n::Key::ImageAttached,
             ));
         }
@@ -582,7 +598,7 @@ mod newline_tests {
             .view(80)
             .lines
             .iter()
-            .any(|line| line.contains("PNG прикреплён")));
+            .any(|line| line.contains("PNG attached")));
         assert_eq!(
             editor.handle(Event::Key(KeyEvent::new(
                 KeyCode::Enter,
@@ -626,6 +642,18 @@ mod newline_tests {
                 assert!(editor.history.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn inline_login_token_is_never_submitted_or_kept_in_recall() {
+        let mut editor = Editor::default();
+        editor.set_text("/login example-not-a-real-token");
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            editor.handle(enter),
+            Action::Submit("/login --inline-token-discarded".into())
+        );
+        assert!(editor.history().is_empty());
     }
 
     #[test]

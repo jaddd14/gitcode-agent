@@ -43,20 +43,19 @@ fn hide_managed_status(multiplexer: &Path, target: &str) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|_| "не удалось настроить сессию GitCode")?;
+        .map_err(|_| "Could not configure the GitCode session")?;
     if status.success() {
         Ok(())
     } else {
-        Err("не удалось скрыть строку psmux в сессии GitCode".into())
+        Err("Could not hide the psmux status bar in the GitCode session".into())
     }
 }
 
 /// Apply display settings before the managed worker draws its header.
 pub fn prepare_psmux_worker() -> Result<(), String> {
-    let multiplexer =
-        gitcode::shell::find_executable("psmux.exe").ok_or("не удалось найти psmux")?;
+    let multiplexer = gitcode::shell::find_executable("psmux.exe").ok_or("Could not find psmux")?;
     let session =
-        std::env::var("PSMUX_SESSION").map_err(|_| "не удалось определить сессию psmux")?;
+        std::env::var("PSMUX_SESSION").map_err(|_| "Could not determine the psmux session")?;
     hide_managed_status(&multiplexer, &session)
 }
 
@@ -70,9 +69,9 @@ fn attach(
         let status = command(multiplexer)
             .args(["select-window", "-t", pane])
             .status()
-            .map_err(|_| "не удалось выбрать окно GitCode")?;
+            .map_err(|_| "Could not select the GitCode window")?;
         if !status.success() {
-            return Err("не удалось выбрать окно GitCode".into());
+            return Err("Could not select the GitCode window".into());
         }
         let _ = command(multiplexer)
             .args(["select-pane", "-t", pane])
@@ -86,11 +85,11 @@ fn attach(
     let status = command(multiplexer)
         .args([action, "-t", target])
         .status()
-        .map_err(|_| "не удалось подключиться к сессии GitCode")?;
+        .map_err(|_| "Could not attach to the GitCode session")?;
     if status.success() {
         Ok(true)
     } else {
-        Err("не удалось подключиться к сессии GitCode; используй gitcode --continue".into())
+        Err("Could not attach to the GitCode session. Try gitcode --continue".into())
     }
 }
 
@@ -100,12 +99,12 @@ pub fn launch(continue_session: bool) -> Result<bool, String> {
         return Ok(false);
     }
     let Some(multiplexer) = gitcode::shell::find_executable("psmux.exe") else {
-        eprintln!("Для продолжения после закрытия терминала установи psmux: https://github.com/psmux/psmux");
+        eprintln!("Install psmux to resume a session after closing the terminal: https://github.com/psmux/psmux");
         return Ok(false);
     };
     let root = std::env::current_dir()
         .and_then(fs::canonicalize)
-        .map_err(|_| "не удалось определить рабочий каталог")?;
+        .map_err(|_| "Could not determine the working directory")?;
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     root.to_string_lossy().to_lowercase().hash(&mut hash);
     let prefix = format!("gitcode-{:016x}-", hash.finish());
@@ -115,10 +114,10 @@ pub fn launch(continue_session: bool) -> Result<bool, String> {
     {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("Для продолжения после закрытия терминала установи psmux: https://github.com/psmux/psmux");
+            eprintln!("Install psmux to resume a session after closing the terminal: https://github.com/psmux/psmux");
             return Ok(false);
         }
-        Err(_) => return Err("не удалось запустить psmux".into()),
+        Err(_) => return Err("Could not start psmux".into()),
     };
     let version = command(&multiplexer)
         .arg("--version")
@@ -132,7 +131,7 @@ pub fn launch(continue_session: bool) -> Result<bool, String> {
             parse_psmux_version(&text)
         });
     if !version.is_some_and(|version| version >= semver::Version::new(3, 4, 0)) {
-        eprintln!("Для фоновой сессии нужна psmux версии 3.4.0 или новее.");
+        eprintln!("Background sessions require psmux 3.4.0 or later.");
         return Ok(false);
     }
     if continue_session && list.status.success() {
@@ -181,7 +180,8 @@ pub fn launch(continue_session: bool) -> Result<bool, String> {
         return Ok(false);
     }
     let name = format!("{prefix}{}", std::process::id());
-    let executable = std::env::current_exe().map_err(|_| "не удалось определить путь к GitCode")?;
+    let executable =
+        std::env::current_exe().map_err(|_| "Could not find the GitCode executable")?;
     let mode = gitcode::theme::detect(
         true,
         std::env::var_os("NO_COLOR").is_some(),
@@ -213,9 +213,9 @@ pub fn launch(continue_session: bool) -> Result<bool, String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|_| "не удалось создать фоновую сессию GitCode")?;
+        .map_err(|_| "Could not start a background GitCode session")?;
     if !status.success() {
-        return Err("не удалось создать фоновую сессию GitCode в psmux".into());
+        return Err("Could not start a background GitCode session in psmux".into());
     }
     if let Err(error) = hide_managed_status(&multiplexer, &name) {
         let _ = command(&multiplexer)

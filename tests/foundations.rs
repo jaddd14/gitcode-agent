@@ -295,6 +295,39 @@ fn executable_uses_stored_credentials_without_polluting_stdout() {
 }
 
 #[test]
+fn executable_doctor_validates_the_selected_profile_and_accepts_keyless_configuration() {
+    let fixture = Fixture::new();
+    let home = fixture.0.join("home");
+    let project = fixture.0.join("project");
+    std::fs::create_dir_all(home.join(".gitcode")).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        home.join(".gitcode/config.toml"),
+        "[[providers]]\nname = 'offline-profile'\nbase_url = 'http://localhost:9000/v1'\nprotocol = 'openai-chat'\napi_key_env = ''\n",
+    ).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_gitcode"))
+        .args(["--provider", "offline-profile", "doctor", "--json"])
+        .env_clear()
+        .envs(isolated_environment(&home))
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let state = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|state| state["name"] == "credentials")
+        .unwrap();
+    assert_eq!(state["ok"], true);
+    assert_eq!(
+        state["detail"],
+        "provider is configured without authentication"
+    );
+}
+
+#[test]
 fn executable_authenticates_with_saved_key_and_hides_reflected_errors() {
     use std::io::{Read, Write};
     use std::net::TcpListener;

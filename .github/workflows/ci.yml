@@ -30,6 +30,11 @@ jobs:
           python-version: '3.12'
       - name: Install declared toolchain
         run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
+      - name: Install tmux for required Linux reconnect tests
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tmux
       - uses: actions/cache@v4
         with:
           path: |
@@ -38,6 +43,8 @@ jobs:
             ${{ github.workspace }}/target
           key: ci-${{ runner.os }}-${{ runner.arch }}-1.99.0-${{ hashFiles('Cargo.lock') }}
       - name: Quality gate (format, clippy, all tests including native shell and mock integrations)
+        env:
+          GITCODE_REQUIRE_TMUX: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: bash scripts/check.sh
       - name: Headless CLI against local mock provider
         run: cargo test --locked --test foundations executable_authenticates_with_saved_key_and_hides_reflected_errors -- --exact

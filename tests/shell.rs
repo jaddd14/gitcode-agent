@@ -421,119 +421,293 @@ async fn foreground_future_drop_and_independent_sessions() {
 }
 
 #[tokio::test]
-async fn background_result_arrives_without_polling() {
+async fn explicit_background_has_bounded_status_wait_and_retains_failure_output() {
     let f = Fixture::new(Mode::Bypass);
     let mut tools = gitcode::tools::Tools::new(f.engine.clone());
-    let started = tools.execute("Bash", &serde_json::json!({"command":"printf job-output; sh -c 'exit 7'", "run_in_background":true})).await.unwrap();
-    assert!(started.contains("background command"), "{started}");
-    let mut collected = Vec::new();
-    for _ in 0..100 {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        collected = tools.take_completed();
-        if !collected.is_empty() {
-            break;
-        }
-    }
-    assert_eq!(collected.len(), 1);
-    let job = &collected[0];
-    assert_eq!(job.exit_code, Some(7));
-    assert!(job.is_error);
-    assert!(job.output.contains("job-output"), "{}", job.output);
+    let control = tools.foreground_shell_control();
+    let notify = tools.completion_notify();
+    let started = tools
+        .execute(
+            "Bash",
+            &serde_json::json!({
+                "command": "printf 'early-output-before-wait\\n'; sleep 0.5; printf late-output; sh -c 'exit 7'",
+                "run_in_background": true
+            }),
+        )
+        .await
+        .unwrap();
     assert!(
-        !job.label.is_empty() && !job.label.starts_with("job-"),
-        "{}",
-        job.label
+        started.starts_with("Background task printf-1 started (running)."),
+        "{started}"
+    );
+    assert!(!control.is_running());
+    assert_eq!(control.running_background_count(), 1);
+    let running = tools
+        .execute(
+            "Bash",
+            &serde_json::json!({"job_id":"printf-1","wait_ms":10}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        running.starts_with("Background task printf-1: running."),
+        "{running}"
+    );
+    let result = tools
+        .execute(
+            "Bash",
+            &serde_json::json!({"job_id":"printf-1","wait_ms":3000}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        result.starts_with("Background task printf-1: failed (exit 7)."),
+        "{result}"
+    );
+    assert!(
+        result.contains("early-output-before-wait\nlate-output"),
+        "{result}"
+    );
+    assert_eq!(control.running_background_count(), 0);
+    tokio::time::timeout(LIMIT, notify.notified())
+        .await
+        .unwrap();
+    let completion = tools.take_completed();
+    assert_eq!(completion.len(), 1);
+    assert_eq!(completion[0].exit_code, Some(7));
+    assert!(completion[0].is_error);
+    assert!(tools.take_completed().is_empty());
+    assert_eq!(
+        tools
+            .execute("Bash", &serde_json::json!({"job_id":"printf-1"}))
+            .await
+            .unwrap_err(),
+        result,
     );
     tools.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn ordinary_command_waits_and_background_completion_wakes_listener() {
+async fn ordinary_command_stays_attached_past_the_old_default_yield() {
     let f = Fixture::new(Mode::Bypass);
     let mut tools = gitcode::tools::Tools::new(f.engine.clone());
-    let output = tools
+    let output = tokio::time::timeout(
+        Duration::from_secs(17),
+        tools.execute(
+            "Bash",
+            &serde_json::json!({"command":"sleep 10.1; printf default-finished"}),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output, "default-finished");
+    assert!(tools.take_completed().is_empty());
+    assert!(tools.background_handles().lock().unwrap().is_empty());
+    tools.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_yield_hint_no_longer_detaches_and_shell_calls_remain_independent() {
+    let f = Fixture::new(Mode::Bypass);
+    let mut tools = gitcode::tools::Tools::new(f.engine.clone());
+    let result = tools
         .execute(
             "Bash",
-            &serde_json::json!({"command":"sleep 1.2; printf finished"}),
+            &serde_json::json!({
+                "command": "export GITCODE_YIELD_TEST=works; printf early; sleep 0.5; printf late",
+                "yield_time_ms": 250
+            }),
         )
         .await
         .unwrap();
-    assert_eq!(output, "finished");
+    assert_eq!(result, "earlylate");
+    let missing = tools
+        .execute(
+            "Bash",
+            &serde_json::json!({"command":"printenv GITCODE_YIELD_TEST"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(missing.contains("[exit code: 1]"), "{missing}");
     assert!(tools.take_completed().is_empty());
+    tools.shutdown().await.unwrap();
+}
 
-    let notify = tools.completion_notify();
+#[tokio::test]
+async fn foreground_background_handoff_does_not_restart_the_process() {
+    let f = Fixture::new(Mode::Bypass);
+    let mut tools = gitcode::tools::Tools::new(f.engine.clone());
+    let control = tools.foreground_shell_control();
+    let input = serde_json::json!({
+        "command": "printf 'once\\n' >> launch-counter; printf initial; sleep 0.8; printf final",
+        "timeout_seconds": 4
+    });
+    let (result, ()) = tokio::join!(tools.execute("Bash", &input), async {
+        tokio::time::timeout(LIMIT, async {
+            while !control.is_running() || !f.root.join("launch-counter").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(control.send_to_background());
+        assert!(!control.send_to_background());
+    });
+    let started = result.unwrap();
+    assert!(
+        started.starts_with("Background task printf-1 moved to background (running)."),
+        "{started}"
+    );
+    assert!(!control.is_running());
+    let finished = tools
+        .execute(
+            "Bash",
+            &serde_json::json!({"job_id":"printf-1","wait_ms":3000}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        finished.starts_with("Background task printf-1: succeeded (exit 0)."),
+        "{finished}"
+    );
+    assert!(finished.ends_with("initialfinal"), "{finished}");
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("launch-counter")).unwrap(),
+        "once\n"
+    );
+    tools.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_retains_its_status_and_stops_the_process() {
+    let f = Fixture::new(Mode::Bypass);
+    let mut tools = gitcode::tools::Tools::new(f.engine.clone());
+    let control = tools.foreground_shell_control();
     tools
         .execute(
             "Bash",
-            &serde_json::json!({"command":"sleep 0.1; printf notified", "run_in_background":true}),
+            &serde_json::json!({
+                "command": "printf 'cancelled-output-before-long-sleep'; sleep 0.8; touch leaked",
+                "run_in_background": true
+            }),
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), notify.notified())
-        .await
-        .unwrap();
-    let completed = tools.take_completed();
-    assert_eq!(completed.len(), 1);
-    assert!(completed[0].output.contains("notified"));
-    assert!(tools.take_completed().is_empty());
-    tools.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn default_wait_yields_long_command_and_reports_completion() {
-    let f = Fixture::new(Mode::Bypass);
-    let mut tools = gitcode::tools::Tools::new(f.engine.clone());
-    let notify = tools.completion_notify();
-    let start = tokio::time::timeout(
-        Duration::from_secs(12),
-        tools.execute(
-            "Bash",
-            &serde_json::json!({"command":"sleep 11; printf default-finished"}),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(start.contains("background task"), "{start}");
-    tokio::time::timeout(Duration::from_secs(5), notify.notified())
-        .await
-        .unwrap();
-    let completed = tools.take_completed();
-    assert_eq!(completed.len(), 1);
-    assert!(completed[0].output.contains("default-finished"));
-    tools.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn yielded_command_does_not_block_next_command_or_share_shell_state() {
-    let f = Fixture::new(Mode::Bypass);
-    let mut tools = gitcode::tools::Tools::new(f.engine.clone());
-    let start = tools.execute("Bash", &serde_json::json!({"command":"export GITCODE_YIELD_TEST=works; printf early; sleep 1.5; printf late", "yield_time_ms":250})).await.unwrap();
-    assert!(start.contains("background task"), "{start}");
-    let env = tokio::time::timeout(
-        Duration::from_millis(800),
-        tools.execute(
-            "Bash",
-            &serde_json::json!({"command":"printenv GITCODE_YIELD_TEST"}),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(env.contains("[exit code: 1]"), "{env}");
-    let mut collected = Vec::new();
-    for _ in 0..100 {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        collected = tools.take_completed();
-        if !collected.is_empty() {
-            break;
+    tokio::time::timeout(LIMIT, async {
+        loop {
+            let status = tools
+                .execute("Bash", &serde_json::json!({"job_id":"printf-1"}))
+                .await
+                .unwrap();
+            if status.contains("cancelled-output") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }
-    assert_eq!(collected.len(), 1);
+    })
+    .await
+    .unwrap();
+    let cancelled = tools
+        .execute("KillShell", &serde_json::json!({"job_id":"printf-1"}))
+        .await
+        .unwrap();
+    assert_eq!(cancelled, "Background task printf-1: cancelled.");
+    let status = tools
+        .execute("Bash", &serde_json::json!({"job_id":"printf-1"}))
+        .await
+        .unwrap_err();
+    assert!(status.starts_with(&cancelled), "{status}");
     assert!(
-        collected[0].exit_code == Some(0) && collected[0].output.contains("late"),
-        "{}",
-        collected[0].output
+        status.contains("cancelled-output-before-long-sleep"),
+        "{status}"
     );
+    assert_eq!(control.running_background_count(), 0);
+    tokio::time::sleep(Duration::from_millis(850)).await;
+    assert!(!f.root.join("leaked").exists());
     tools.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn promoted_command_keeps_its_original_deadline() {
+    let f = Fixture::new(Mode::Bypass);
+    let mut tools = gitcode::tools::Tools::new(f.engine.clone());
+    let control = tools.foreground_shell_control();
+    let input = serde_json::json!({"command":"sleep 4; touch after-deadline","timeout_seconds":1});
+    let (result, ()) = tokio::join!(tools.execute("Bash", &input), async {
+        tokio::time::timeout(LIMIT, async {
+            while !control.is_running() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(control.send_to_background());
+    });
+    let started = result.unwrap();
+    assert!(
+        started.starts_with("Background task sleep-1 moved to background (running)."),
+        "{started}"
+    );
+    let status = tools
+        .execute(
+            "Bash",
+            &serde_json::json!({"job_id":"sleep-1","wait_ms":3000}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(status, "Background task sleep-1: timed out.");
+    assert!(!f.root.join("after-deadline").exists());
+    tools.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_background_does_not_run_or_offer_promotion() {
+    let f = Fixture::new(Mode::Plan);
+    let mut tools = gitcode::tools::Tools::new(f.engine.clone());
+    let control = tools.foreground_shell_control();
+    let refused = tools
+        .execute(
+            "Bash",
+            &serde_json::json!({
+                "command": "touch never-created",
+                "run_in_background": true
+            }),
+        )
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(!f.root.join("never-created").exists());
+    assert!(!control.is_running());
+    assert!(!control.send_to_background());
+    assert_eq!(control.running_background_count(), 0);
+}
+
+#[tokio::test]
+async fn foreground_shell_retains_failure_status_after_truncation() {
+    let f = Fixture::new(Mode::Bypass);
+    let mut tools = gitcode::tools::Tools::new(f.engine.clone());
+    let failure = tools
+        .execute(
+            "Bash",
+            &serde_json::json!({"command":"printf '%0102000d' 0; sh -c 'exit 7'"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(failure.contains("[output truncated]"));
+    assert!(failure.ends_with("[exit code: 7]"));
+    assert!(failure.len() <= gitcode::tools::shell::OUTPUT_LIMIT);
+
+    let timeout = tools
+        .execute(
+            "Bash",
+            &serde_json::json!({
+                "command":"printf '%0102000d' 0; sleep 5",
+                "timeout_seconds": 1,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(timeout.contains("[output truncated]"));
+    assert!(timeout.ends_with("[command timed out]"));
+    assert!(timeout.len() <= gitcode::tools::shell::OUTPUT_LIMIT);
 }

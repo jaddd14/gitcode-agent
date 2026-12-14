@@ -70,8 +70,8 @@ impl Pending {
             return Frame {
                 lines: picker::constrain(
                     vec![
-                        picker::heading("  Увеличь окно терминала", width, &theme, mode),
-                        picker::text("  esc отказ", width, theme.placeholder, mode),
+                        picker::heading("  Resize terminal to approve", width, &theme, mode),
+                        picker::text("  Esc Deny", width, theme.placeholder, mode),
                     ],
                     height,
                 ),
@@ -82,24 +82,19 @@ impl Pending {
         let (capacity, paged) = Self::layout(height, command.len());
         let max_scroll = command.len().saturating_sub(capacity);
         let scroll = self.scroll.min(max_scroll);
-        let mut lines = vec![picker::heading(
-            "  Разрешить выполнение команды?",
-            width,
-            &theme,
-            mode,
-        )];
+        let mut lines = vec![picker::heading("  Allow this action?", width, &theme, mode)];
         for line in command.iter().skip(scroll).take(capacity) {
             lines.push(picker::text(
                 &format!("  {line}"),
                 width,
-                theme.panel_text,
+                theme.transcript_chrome().text,
                 mode,
             ));
         }
         if paged {
             lines.push(picker::text(
                 &format!(
-                    "  Команда: {}–{} / {} · PgUp/PgDn",
+                    "  Lines: {}–{} / {} · PgUp/PgDn",
                     scroll + 1,
                     (scroll + capacity).min(command.len()),
                     command.len()
@@ -111,17 +106,22 @@ impl Pending {
         }
         lines.push(String::new());
         let similar = self.request.prefix.as_ref().map_or_else(
-            || "2. Похожие команды недоступны".to_owned(),
-            |prefix| format!("2. Похожие: {prefix} … (до конца чата)"),
+            || "2. Similar unavailable".to_owned(),
+            |prefix| format!("2. Allow similar: {prefix} … (this chat)"),
         );
-        let options = ["1. Да, один раз".to_owned(), similar, "3. Нет".to_owned()];
+        // This modal belongs to the upper transcript, not the permanent input.
+        let mut choice_theme = theme.clone();
+        if !theme.has_black_canvas() {
+            choice_theme.rose = theme.transcript_chrome().accent;
+        }
+        let options = ["1. Allow once".to_owned(), similar, "3. Deny".to_owned()];
         if height < 6 {
             lines.push(picker::choice(
                 true,
                 &options[self.selected],
                 "",
                 width,
-                &theme,
+                &choice_theme,
                 mode,
             ));
         } else {
@@ -131,14 +131,14 @@ impl Pending {
                     label,
                     "",
                     width,
-                    &theme,
+                    &choice_theme,
                     mode,
                 ));
             }
         }
         lines.push(String::new());
         lines.push(picker::text(
-            "  ↑↓ выбрать   enter подтвердить   esc отказ",
+            "  ↑↓ Choose   Enter Confirm   Esc Deny",
             width,
             theme.placeholder,
             mode,
@@ -248,16 +248,28 @@ mod tests {
         let lines = p.frame(80, 12, ColorMode::None).lines;
         assert!(lines[1].contains("git status"));
         assert!(lines[2].is_empty());
-        assert!(lines[3].contains("1. Да"));
+        assert!(lines[3].contains("1. Allow"));
         assert!(lines[6].is_empty());
-        assert!(lines[7].contains("enter подтвердить"));
+        assert!(lines[7].contains("Enter Confirm"));
         for height in 7..=12 {
             let lines = p.frame(80, height, ColorMode::None).lines;
             assert!(lines.len() <= height);
             assert!(lines.iter().any(|line| line.contains("git status")));
-            assert!(lines.iter().any(|line| line.contains("› 3. Нет")));
-            assert!(lines.last().unwrap().contains("enter подтвердить"));
+            assert!(lines.iter().any(|line| line.contains("› 3. Deny")));
+            assert!(lines.last().unwrap().contains("Enter Confirm"));
         }
+    }
+
+    #[test]
+    fn approval_modal_caret_uses_only_the_upper_amber_role() {
+        let p = pending("git status", None);
+        let mode = ColorMode::TrueColor;
+        let theme = Theme::default();
+        let markup = p.frame(80, 12, mode).lines.join("\n");
+        let amber = crate::theme::foreground(theme.transcript_chrome().accent, mode);
+        let legacy = crate::theme::foreground(theme.rose, mode);
+        assert!(markup.contains(&format!("{amber} › ")));
+        assert!(!markup.contains(&format!("{legacy} › ")));
     }
 
     #[test]
@@ -265,8 +277,8 @@ mod tests {
         let mut p = pending("git status --short", Some("git status"));
         let lines = p.frame(80, 12, ColorMode::None).lines.join("\n");
         assert!(lines.contains("git status --short"));
-        assert!(lines.contains("Похожие: git status"));
-        assert!(lines.contains("› 3. Нет"));
+        assert!(lines.contains("Allow similar: git status"));
+        assert!(lines.contains("› 3. Deny"));
         assert_eq!(
             p.answer(&key(KeyCode::Enter), 80, 12),
             Some(ShellApproval::Deny)
@@ -296,7 +308,7 @@ mod tests {
             Some(ShellApproval::Deny)
         );
         let frame = p.frame(40, 5, ColorMode::None);
-        assert!(frame.lines.join("\n").contains("Увеличь окно"));
+        assert!(frame.lines.join("\n").contains("Resize terminal"));
     }
 
     #[test]

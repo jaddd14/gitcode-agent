@@ -2,9 +2,10 @@
 
 use super::header::{LOGO_COLUMNS, LOGO_ROWS};
 use super::{clip, input::Editor, statusbar::Status};
-use crate::theme::{ColorMode, Theme};
+use crate::theme::{self, ColorMode, Rgb, Theme};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::io::{self, BufWriter, Write};
+use unicode_width::UnicodeWidthStr;
 
 const KITTY_LOGO_ID: u32 = 7_431;
 const KITTY_CHUNK_SIZE: usize = 4_096;
@@ -36,11 +37,11 @@ fn subagent_spinner(elapsed_ms: u64, ascii: bool) -> &'static str {
 
 pub(super) fn elapsed_duration(mut seconds: u64) -> String {
     const UNITS: [(u64, &str); 5] = [
-        (365 * 24 * 60 * 60, "г"),
-        (7 * 24 * 60 * 60, "нед"),
-        (24 * 60 * 60, "д"),
-        (60 * 60, "ч"),
-        (60, "м"),
+        (365 * 24 * 60 * 60, "y"),
+        (7 * 24 * 60 * 60, "w"),
+        (24 * 60 * 60, "d"),
+        (60 * 60, "h"),
+        (60, "m"),
     ];
     let mut parts = Vec::new();
     for (size, suffix) in UNITS {
@@ -50,7 +51,7 @@ pub(super) fn elapsed_duration(mut seconds: u64) -> String {
             seconds %= size;
         }
     }
-    parts.push(format!("{seconds}с"));
+    parts.push(format!("{seconds}s"));
     parts.join(" ")
 }
 use super::capabilities::Capabilities;
@@ -58,6 +59,401 @@ use crossterm::{
     terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
     QueueableCommand,
 };
+
+// Keep one quiet slot, with a genuine phase and small inline counters. Tool
+// identities belong to the transcript; the detach hint is only an affordance.
+fn activity_row(status: &Status, width: usize, ascii: bool) -> Option<String> {
+    let width = width.min(60);
+    let dot = if ascii { "..." } else { "…" };
+    if status.retry_notice.is_some() {
+        return Some(super::widgets::ellipsis(
+            &format!(" ! Reconnecting{dot}"),
+            width,
+            ascii,
+        ));
+    }
+    if !status.busy {
+        return None;
+    }
+    let marker = if ascii { "*" } else { "✶" };
+    let phase_seconds = status
+        .elapsed_millis
+        .saturating_sub(status.activity_since_ms)
+        / 1000;
+    let label = if status.compacting {
+        "Preparing context"
+    } else {
+        match status.activity {
+            super::statusbar::TurnActivity::Tools => "Working",
+            super::statusbar::TurnActivity::Responding => "Writing",
+            super::statusbar::TurnActivity::Thinking => match phase_seconds {
+                0..=2 => "Thinking",
+                3..=5 => "Considering",
+                6..=9 => "Working it out",
+                _ => "Still thinking",
+            },
+        }
+    };
+    let mut caption = format!(" {marker} {label}{dot}");
+    let divider = if ascii { " | " } else { " · " };
+    let short_hint = "Ctrl+G";
+    let show_hint = status.can_background
+        && !status.compacting
+        && caption.width() + divider.width() + short_hint.width() <= width;
+    let reserve = if show_hint {
+        divider.width() + short_hint.width()
+    } else {
+        0
+    };
+    let elapsed = elapsed_duration(status.elapsed_secs.max(status.elapsed_millis / 1000));
+    let tokens = (status.turn_output > 0).then(|| {
+        format!(
+            "{}{} tokens",
+            if status.turn_output_estimated {
+                "~"
+            } else {
+                ""
+            },
+            super::statusbar::compact(status.turn_output)
+        )
+    });
+    for value in [Some(elapsed), tokens].into_iter().flatten() {
+        if caption.width() + divider.width() + value.width() + reserve <= width {
+            caption.push_str(divider);
+            caption.push_str(&value);
+        }
+    }
+    if show_hint {
+        let long_hint = "Ctrl+G to background";
+        let hint = if caption.width() + divider.width() + long_hint.width() <= width {
+            long_hint
+        } else {
+            short_hint
+        };
+        caption.push_str(divider);
+        caption.push_str(hint);
+    }
+    Some(super::widgets::ellipsis(&caption, width, ascii))
+}
+
+fn is_activity_caption(row: &str) -> bool {
+    if row.starts_with(" ! Reconnecting") {
+        return true;
+    }
+    let Some(caption) = row.strip_prefix(" ✶ ").or_else(|| row.strip_prefix(" * ")) else {
+        return false;
+    };
+    matches!(
+        caption.split(['…', '.']).next(),
+        Some(
+            "Thinking"
+                | "Considering"
+                | "Working it out"
+                | "Still thinking"
+                | "Working"
+                | "Writing"
+                | "Preparing context"
+        )
+    )
+}
+
+pub(super) fn style_activity_row(row: &str, theme: &Theme, mode: ColorMode) -> String {
+    let row = super::widgets::unstyled(row);
+    let Some(rest) = row.strip_prefix(' ') else {
+        return row;
+    };
+    let Some((marker, label)) = rest.split_once(' ') else {
+        return row;
+    };
+    let ink = theme.transcript_chrome();
+    let (name, detail) = label
+        .find(" · ")
+        .or_else(|| label.find(" | "))
+        .map_or((label, ""), |at| label.split_at(at));
+    let color = if marker == "!" {
+        theme.warn
+    } else {
+        ink.accent
+    };
+    format!(
+        " {}{marker} {}{name}{}{detail}{}",
+        theme::foreground(color, mode),
+        theme::foreground(ink.text, mode),
+        theme::foreground(ink.muted, mode),
+        theme::reset(mode),
+    )
+}
+
+fn composer_metrics(status: &Status, width: usize) -> String {
+    let line = status.line(width);
+    let (details, context) = line
+        .rsplit_once("ctx ")
+        .map_or((line.as_str(), None), |(left, right)| (left, Some(right)));
+    let details = details
+        .trim_end()
+        .split(" │ ")
+        .filter(|field| !matches!(*field, "cache 0" | "— tok/s" | "—"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    match context {
+        Some(bar) => {
+            let context = format!("ctx {}", bar.replace(" │ ", " · "));
+            format!(
+                "{}{context}",
+                super::widgets::fit(&details, width.saturating_sub(context.width()))
+            )
+        }
+        None => super::widgets::fit(&details, width),
+    }
+}
+
+fn composer_footer(status: &Status, width: usize, ascii: bool, notice: Option<&str>) -> String {
+    let hint = if width >= 70 {
+        if ascii {
+            "Shift+End | Latest"
+        } else {
+            "Shift+End · Latest"
+        }
+    } else {
+        "Shift+End"
+    };
+    let gap = if width < 28 { " " } else { "  " };
+    let room = width.saturating_sub(1 + hint.width() + gap.len());
+    if room == 0 {
+        return clip(&format!(" {hint}"), width);
+    }
+    let details = notice.map_or_else(
+        || composer_metrics(status, room),
+        |text| super::widgets::fit(text, room),
+    );
+    format!(" {hint}{gap}{details}")
+}
+
+fn dim_between(from: Rgb, to: Rgb, weight: u16) -> Rgb {
+    let blend =
+        |a: u8, b: u8| ((u16::from(a) * weight + u16::from(b) * (100 - weight)) / 100) as u8;
+    Rgb(
+        blend(from.0, to.0),
+        blend(from.1, to.1),
+        blend(from.2, to.2),
+    )
+}
+
+// Keep the numbers neutral. The green direction is explicit even on an
+// ANSI-16 terminal, where the normal success shade would quantize to cyan.
+fn token_arrow_markup(row: &str, theme: &Theme, mode: ColorMode, muted: &str) -> String {
+    let green = if mode == ColorMode::Ansi16 {
+        theme::foreground(Rgb(0, 255, 0), mode)
+    } else {
+        theme::foreground(theme.ok, mode)
+    };
+    let count = |text: &str| {
+        let text = text.trim_start_matches('~');
+        text.bytes().any(|b| b.is_ascii_digit())
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'k' | b'M'))
+    };
+    row.split(" · ")
+        .map(|part| {
+            let trailing = part.len() - part.trim_end().len();
+            let tokens = part
+                .trim_end()
+                .strip_suffix('↓')
+                .and_then(|text| text.split_once("↑ "));
+            if let Some((input, output)) =
+                tokens.filter(|(left, right)| count(left) && count(right))
+            {
+                format!(
+                    "{input}{green}↑{muted} {output}{green}↓{muted}{}",
+                    " ".repeat(trailing)
+                )
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn style_quiet_metrics(row: &str, theme: &Theme, mode: ColorMode) -> String {
+    let muted_color = theme.tool_chrome().muted;
+    let muted = theme::foreground(muted_color, mode);
+    let warm = theme::foreground(orange_control(mode), mode);
+    let yellow = theme::foreground(
+        if mode == ColorMode::Ansi16 {
+            Rgb(255, 255, 0)
+        } else {
+            Rgb(244, 215, 119)
+        },
+        mode,
+    );
+    let reset = theme::reset(mode);
+    let mut styled = String::new();
+    let mut details = row;
+    if let Some(tail) = row.strip_prefix(" Shift+End") {
+        styled.push_str(&format!(" {warm}Shift+End{muted}"));
+        let caption = [" · Latest", " | Latest"]
+            .into_iter()
+            .find(|caption| tail.starts_with(caption))
+            .unwrap_or("");
+        styled.push_str(caption);
+        details = &tail[caption.len()..];
+    }
+    let text = details.trim_start_matches(' ');
+    styled.push_str(&muted);
+    styled.push_str(&details[..details.len() - text.len()]);
+    details = text;
+    if let Some((model, tail)) = details.split_once(" · ") {
+        if !model.ends_with('↓')
+            && !model.ends_with('↑')
+            && !["ctx ", "✓ ", "+ "]
+                .iter()
+                .any(|prefix| model.starts_with(prefix))
+        {
+            styled.push_str(&format!("{yellow}{model}{muted} · "));
+            details = tail;
+        }
+    }
+    if let Some((before, bar)) = details.rsplit_once("ctx ") {
+        let filled = bar
+            .chars()
+            .take_while(|c| matches!(c, '▮' | '#'))
+            .map(char::len_utf8)
+            .sum::<usize>();
+        let color = theme::foreground(dim_between(theme.ok, muted_color, 55), mode);
+        styled.push_str(&token_arrow_markup(before, theme, mode, &muted));
+        styled.push_str(&format!(
+            "ctx {color}{}{muted}{}",
+            &bar[..filled],
+            &bar[filled..]
+        ));
+    } else {
+        styled.push_str(&token_arrow_markup(details, theme, mode, &muted));
+    }
+    styled.push_str(reset);
+    styled
+}
+
+/// Warm controls avoid magenta on the ANSI-16 fallback.
+pub(super) fn orange_control(mode: ColorMode) -> Rgb {
+    if mode == ColorMode::Ansi16 {
+        Rgb(128, 128, 0)
+    } else {
+        Rgb(255, 159, 93)
+    }
+}
+
+// Frame rows remain width-tested plain text. The composer only styles its own
+// known markers and leaves prompt edges and all other widgets to their renderer.
+pub(super) fn style_composer_row(
+    row: &str,
+    theme: &Theme,
+    mode: ColorMode,
+    elapsed_ms: u64,
+) -> String {
+    let row = super::widgets::unstyled(row);
+    if let Some(notice) = row.strip_prefix(" ! ") {
+        let marker = theme::foreground(theme.warn, mode);
+        let muted = if mode == ColorMode::Ansi16 {
+            Rgb(128, 128, 128)
+        } else {
+            theme.tool_chrome().muted
+        };
+        return format!(
+            " {marker}! {}{notice}{}",
+            theme::foreground(muted, mode),
+            theme::reset(mode)
+        );
+    }
+    let chrome = theme.tool_chrome();
+    let muted = theme::foreground(chrome.muted, mode);
+    let reset = theme::reset(mode);
+    if row.starts_with(" Shift+End") || row.trim_start().starts_with("ctx ") {
+        return style_quiet_metrics(&row, theme, mode);
+    }
+    if let Some(body) = row.strip_prefix(' ') {
+        if let Some(marker) = body
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '✻' | '*' | '▪' | '=' | '!'))
+        {
+            let marker_len = marker.len_utf8();
+            if let Some(content) = body[marker_len..].strip_prefix(' ') {
+                let split = content.find("  ").unwrap_or(content.len());
+                let (primary, secondary) = content.split_at(split);
+                let is_tool = matches!(marker, '▪' | '=');
+                let failed = is_tool && primary.starts_with("Tool failed");
+                let reconnect = marker == '!';
+                let accent = if failed {
+                    theme.error
+                } else if reconnect {
+                    theme.warn
+                } else if is_tool {
+                    chrome.accent
+                } else {
+                    let pulse = [100, 92, 83, 78, 83, 92][((elapsed_ms / 150) % 6) as usize];
+                    dim_between(theme.rose_soft, chrome.muted, pulse)
+                };
+                let label =
+                    theme::foreground(if reconnect { theme.warn } else { chrome.text }, mode);
+                let accent = theme::foreground(accent, mode);
+                let surface = if is_tool {
+                    theme::background(chrome.surface, mode)
+                } else {
+                    String::new()
+                };
+                return format!(
+                    " {surface}{accent}{marker} {label}{primary}{reset}{muted}{secondary}{reset}"
+                );
+            }
+        }
+    }
+    super::widgets::style_live_row(&row, theme, mode, elapsed_ms)
+}
+
+// A selected slash-menu choice sits above the input. Color only its marker
+// and command name; the typed command inside the protected frame keeps its
+// established coloring.
+fn style_slash_popup_choice(row: &str, theme: &Theme, mode: ColorMode) -> Option<String> {
+    let tail = row.strip_prefix(" › /")?;
+    let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+    if end == 0 {
+        return None;
+    }
+    let accent = theme::foreground(theme.transcript_chrome().accent, mode);
+    let muted = theme::foreground(theme.transcript_chrome().muted, mode);
+    Some(format!(
+        " {accent}› /{}{muted}{}{}",
+        &tail[..end],
+        &tail[end..],
+        theme::reset(mode),
+    ))
+}
+
+// Only these existing left-edge cells take the new accent. Keep the existing
+// renderer for every other cell, including slash command text and the caret.
+fn style_prompt_accent(
+    row: &str,
+    outline: bool,
+    theme: &Theme,
+    mode: ColorMode,
+    elapsed_ms: u64,
+) -> String {
+    if theme.has_black_canvas() {
+        return style_composer_row(row, theme, mode, elapsed_ms);
+    }
+    let accent = theme.transcript_chrome().accent;
+    if outline {
+        let mut edge_theme = theme.clone();
+        edge_theme.rose = accent;
+        return style_composer_row(row, &edge_theme, mode, elapsed_ms);
+    }
+    let styled = style_composer_row(row, theme, mode, elapsed_ms);
+    let rose = theme::foreground(theme.rose, mode);
+    let amber = theme::foreground(accent, mode);
+    styled.replacen(&format!("{rose}›"), &format!("{amber}›"), 1)
+}
 
 /// Cursor-aware projection ready to paint without provider or filesystem work.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,29 +464,74 @@ pub struct Frame {
     pub cursor: Option<(usize, usize)>,
 }
 impl Frame {
+    // Recognize the actual input frame, not arbitrary bordered status cards.
+    fn input_outline(&self, styled_prefix: usize) -> Option<(usize, usize)> {
+        let (cursor_row, _) = self.cursor?;
+        let rows = self.lines.get(styled_prefix..cursor_row)?;
+        let top = styled_prefix
+            + rows.iter().rposition(|row| {
+                (row.starts_with('╭') && row.ends_with('╮'))
+                    || (row.starts_with('+') && row.ends_with('+'))
+            })?;
+        if !self.lines.get(top + 1)?.starts_with(" › ") {
+            return None;
+        }
+        let bottom = cursor_row
+            + self.lines.get(cursor_row..)?.iter().position(|row| {
+                (row.starts_with('╰') && row.ends_with('╯'))
+                    || (row.starts_with('+') && row.ends_with('+'))
+            })?;
+        Some((top, bottom))
+    }
+
+    fn activity_index(&self, styled_prefix: usize, outline_top: usize) -> Option<usize> {
+        let rows = self.lines.get(styled_prefix..outline_top)?;
+        let caption = rows.iter().rposition(|row| !row.is_empty())?;
+        let label = &rows[caption];
+        is_activity_caption(label).then_some(styled_prefix + caption)
+    }
+
     /// Build a live input and status area, scrolling tall prompts around the cursor.
     pub fn input(editor: &Editor, status: &Status, width: usize, height: usize) -> Self {
+        Self::input_with_scroll(editor, status, width, height, false)
+    }
+
+    pub(super) fn input_with_scroll(
+        editor: &Editor,
+        status: &Status,
+        width: usize,
+        height: usize,
+        _scrolled_back: bool,
+    ) -> Self {
         let width = width.max(1);
         let height = height.max(1);
         if width < 8 || height < 5 {
             return Self {
-                lines: vec![status.line(width)],
+                lines: vec![composer_footer(
+                    status,
+                    width,
+                    super::widgets::Glyphs::detect().ascii,
+                    None,
+                )],
                 cursor: None,
             };
         }
         let glyphs = super::widgets::Glyphs::detect();
         let view = editor.view(width.saturating_sub(4).max(1));
-        let activity_rows = usize::from(status.busy)
-            + usize::from(status.retry_notice.is_some())
-            + usize::from(status.busy && status.retry_notice.is_some())
-            + usize::from(status.busy || status.retry_notice.is_some());
+        // Thinking, tools, retry and streaming share the same two rows
+        // (one line and a separator). Changing phases must not move the chat.
+        let activity = activity_row(status, width, glyphs.ascii);
+        let activity_gap = height >= 8;
+        let activity_rows = usize::from(activity.is_some()) * (1 + usize::from(activity_gap));
+        let show_divider = height >= 7;
+        let footer_rows = 1 + usize::from(show_divider);
         let agent_rows = status
             .subagents
             .len()
             .min(3)
             .min(height.saturating_sub(8 + activity_rows));
         let capacity = height
-            .saturating_sub(4 + activity_rows + agent_rows)
+            .saturating_sub(2 + footer_rows + activity_rows + agent_rows)
             .clamp(1, 12);
         let start = (view.cursor_row + 1).saturating_sub(capacity);
         let body = view
@@ -100,7 +541,7 @@ impl Frame {
             .take(capacity)
             .map(|text| {
                 if text.is_empty() && view.lines.len() == 1 {
-                    "Спроси, или / для команд".to_owned()
+                    "Ask or / for commands".to_owned()
                 } else {
                     text.clone()
                 }
@@ -132,84 +573,59 @@ impl Frame {
             view.cursor_row - start + 1,
             (view.cursor_col + 3).min(width - 2),
         ));
-        let mut above = Vec::new();
-        if let Some(notice) = &status.retry_notice {
-            let prefix = if notice.starts_with('▲') {
-                ""
-            } else {
-                "▲ "
-            };
-            above.push(clip(&format!("{prefix}{notice}"), width));
-            if status.busy {
-                above.push(String::new());
-            }
-        }
-        if status.busy {
-            let verb = if status.compacting {
-                "Сжимаю контекст"
-            } else {
-                "Думаю"
-            };
-            let mark = if glyphs.ascii { '*' } else { '✻' };
-            above.push(clip(
-                &format!(
-                    " {mark} {verb}… ({} · ↓ {}{} токенов)",
-                    elapsed_duration(status.elapsed_secs),
-                    if status.output_estimated && status.turn_output > 0 {
-                        "~"
-                    } else {
-                        ""
-                    },
-                    super::statusbar::compact(status.turn_output)
-                ),
-                width,
-            ));
-        }
-        if !above.is_empty() {
-            above.push(String::new());
+        if let Some(activity) = activity {
             if let Some((row, _)) = &mut cursor {
-                *row += above.len();
+                *row += activity_rows;
             }
-            lines.splice(0..0, above);
+            lines.insert(0, activity);
+            if activity_gap {
+                lines.insert(1, String::new());
+            }
         }
         let hint_line = if status.busy {
             String::new()
         } else if let Some(toast) = &status.toast {
-            clip(toast, width)
+            clip(&format!(" ! {toast}"), width)
         } else {
             String::new()
         };
-        if !hint_line.is_empty() {
+        if !hint_line.is_empty() && lines.len() + footer_rows + agent_rows < height {
             lines.push(hint_line);
         }
         let copy_notice = status.copied_chars.map(|count| {
-            let word = match (count % 100, count % 10) {
-                (11..=14, _) => "символов",
-                (_, 1) => "символ",
-                (_, 2..=4) => "символа",
-                _ => "символов",
+            let word = if count == 1 {
+                "character"
+            } else {
+                "characters"
             };
             clip(
                 &format!(
-                    "  {} Скопировано · {count} {word}",
+                    "  {} Copied · {count} {word}",
                     if glyphs.ascii { "+" } else { "✓" }
                 ),
                 width,
             )
         });
-        lines.push(copy_notice.unwrap_or_else(|| status.line(width)));
-        lines.push(super::widgets::divider(width, glyphs));
+        lines.push(composer_footer(
+            status,
+            width,
+            glyphs.ascii,
+            copy_notice.as_deref(),
+        ));
+        if show_divider {
+            lines.push(super::widgets::divider(width, glyphs));
+        }
         for run in status.subagents.iter().rev().take(agent_rows).rev() {
             let (mark, state) = match run.state {
                 crate::agent::agency::SubagentRunState::Running => (
                     subagent_spinner(status.elapsed_millis, glyphs.ascii),
-                    run.current_tool.as_deref().unwrap_or("Думает"),
+                    run.current_tool.as_deref().unwrap_or("Thinking…"),
                 ),
                 crate::agent::agency::SubagentRunState::Completed => {
-                    (if glyphs.ascii { "+" } else { "✓" }, "Готово")
+                    (if glyphs.ascii { "+" } else { "✓" }, "Done")
                 }
                 crate::agent::agency::SubagentRunState::Failed => {
-                    (if glyphs.ascii { "x" } else { "×" }, "Ошибка")
+                    (if glyphs.ascii { "x" } else { "×" }, "Failed")
                 }
             };
             lines.push(clip(
@@ -323,6 +739,26 @@ impl<W: Write> Renderer<W> {
             .write_all(b"\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h")?;
         self.writer.flush()
     }
+    pub(super) fn heading_visible(&self) -> bool {
+        self.viewport
+            .as_ref()
+            .is_some_and(super::viewport::Viewport::heading_visible)
+    }
+    pub(super) fn set_heading(&mut self, rows: &[String]) -> io::Result<()> {
+        if let Some(viewport) = &mut self.viewport {
+            viewport.set_heading(rows);
+            Ok(())
+        } else {
+            self.finalize_styled(rows)
+        }
+    }
+
+    pub(super) fn replace_heading_mark(&mut self, rows: &[String]) {
+        if let Some(viewport) = &mut self.viewport {
+            viewport.replace_heading_mark(rows);
+        }
+    }
+
     /// Apply a mouse gesture to the conversation viewport.
     pub fn mouse(&mut self, event: crossterm::event::MouseEvent) {
         if let Some(viewport) = &mut self.viewport {
@@ -388,9 +824,14 @@ impl<W: Write> Renderer<W> {
     /// Update geometry; the next event-driven paint reflows its frame.
     pub fn resize(&mut self, width: usize, height: usize) {
         self.size = (width.max(1), height.max(1));
+        self.invalidate();
+    }
+
+    /// Repaint even when the frame contents have not changed.
+    pub(super) fn invalidate(&mut self) {
         self.force_redraw = true;
-        if let Some(v) = &mut self.viewport {
-            v.invalidate();
+        if let Some(viewport) = &mut self.viewport {
+            viewport.invalidate();
         }
     }
     /// Apply a selected palette to subsequent live and finalized output.
@@ -501,6 +942,23 @@ impl<W: Write> Renderer<W> {
             Ok(())
         })
     }
+    /// Keep adjacent compact tool rows in a single transcript block.
+    pub(super) fn finalize_tool_group(&mut self, rows: &[String]) -> io::Result<()> {
+        if let Some(viewport) = &mut self.viewport {
+            viewport.append_tool_group(rows);
+            return Ok(());
+        }
+        let mut block = Vec::new();
+        super::tool_card::append_compact_group(&mut block, rows, false);
+        self.finalize_styled(&block)
+    }
+
+    pub(super) fn tool_block_has_gap(&self) -> bool {
+        self.viewport
+            .as_ref()
+            .is_some_and(super::viewport::Viewport::tool_block_has_gap)
+    }
+
     /// Append a command or notification card with a yellow outline.
     pub fn finalize_card(&mut self, rows: &[String]) -> io::Result<()> {
         if !self.interactive {
@@ -608,6 +1066,26 @@ impl<W: Write> Renderer<W> {
     ) -> io::Result<()> {
         self.paint_inner(frame, false, prefix, None, None, false)
     }
+    /// Retain rendered lines of an unvalidated reply so the viewport can
+    /// scroll through the draft without publishing it to the transcript.
+    pub(super) fn stage_response_rows(&mut self, rows: &[String]) {
+        if let Some(viewport) = &mut self.viewport {
+            viewport.append_draft(rows);
+        }
+    }
+
+    pub(super) fn discard_response_rows(&mut self) {
+        if let Some(viewport) = &mut self.viewport {
+            viewport.discard_draft();
+        }
+    }
+
+    pub(super) fn commit_response_rows(&mut self) {
+        if let Some(viewport) = &mut self.viewport {
+            viewport.commit_draft();
+        }
+    }
+
     /// Append stable streamed rows and continue the conversation in place.
     pub fn paint_stream_flow(
         &mut self,
@@ -728,20 +1206,43 @@ impl<W: Write> Renderer<W> {
         panel: Option<InlinePanel>,
         bottom: bool,
     ) -> io::Result<()> {
+        let outline = if !styled && panel.is_none() {
+            frame.input_outline(styled_prefix)
+        } else {
+            None
+        };
+        let activity = outline.and_then(|(top, _)| frame.activity_index(styled_prefix, top));
+        let paint_composer = |index, row: &str, theme: &Theme, mode, elapsed| {
+            if Some(index) == activity {
+                style_activity_row(row, theme, mode)
+            } else if let Some((top, bottom)) = outline {
+                if index == top || index == bottom {
+                    style_prompt_accent(row, true, theme, mode, elapsed)
+                } else if index == top + 1 {
+                    style_prompt_accent(row, false, theme, mode, elapsed)
+                } else if index < top {
+                    style_slash_popup_choice(row, theme, mode)
+                        .unwrap_or_else(|| style_composer_row(row, theme, mode, elapsed))
+                } else {
+                    style_composer_row(row, theme, mode, elapsed)
+                }
+            } else {
+                style_composer_row(row, theme, mode, elapsed)
+            }
+        };
         if let Some(viewport) = &mut self.viewport {
             let mut frame = frame.clone();
             for (index, row) in frame.lines.iter_mut().enumerate() {
                 if !styled && index >= styled_prefix {
-                    *row = super::widgets::style_live_row(
-                        row,
-                        &self.theme,
-                        self.mode,
-                        self.activity_millis,
-                    );
+                    *row = paint_composer(index, row, &self.theme, self.mode, self.activity_millis);
                 }
             }
             viewport.set_frame(&frame, styled_prefix);
-            return viewport.draw(&mut self.writer, self.size);
+            return viewport.draw_with_canvas(
+                &mut self.writer,
+                self.size,
+                self.theme.canvas_style(self.mode),
+            );
         }
         if !self.interactive {
             return Ok(());
@@ -763,12 +1264,7 @@ impl<W: Write> Renderer<W> {
                 if solid_panel {
                     super::widgets::style_info_panel_row(&text, &self.theme, self.mode)
                 } else {
-                    super::widgets::style_live_row(
-                        &text,
-                        &self.theme,
-                        self.mode,
-                        self.activity_millis,
-                    )
+                    paint_composer(index, &text, &self.theme, self.mode, self.activity_millis)
                 }
             })
             .collect::<Vec<_>>();
@@ -1052,17 +1548,17 @@ mod elapsed_tests {
     #[test]
     fn displays_elapsed_time_across_unit_boundaries() {
         for (seconds, expected) in [
-            (0, "0с"),
-            (59, "59с"),
-            (60, "1м 0с"),
-            (72, "1м 12с"),
-            (562, "9м 22с"),
-            (3_600, "1ч 0с"),
-            (6_852, "1ч 54м 12с"),
-            (86_400, "1д 0с"),
-            (604_800, "1нед 0с"),
-            (31_536_000, "1г 0с"),
-            (32_234_472, "1г 1нед 1д 2ч 1м 12с"),
+            (0, "0s"),
+            (59, "59s"),
+            (60, "1m 0s"),
+            (72, "1m 12s"),
+            (562, "9m 22s"),
+            (3_600, "1h 0s"),
+            (6_852, "1h 54m 12s"),
+            (86_400, "1d 0s"),
+            (604_800, "1w 0s"),
+            (31_536_000, "1y 0s"),
+            (32_234_472, "1y 1w 1d 2h 1m 12s"),
         ] {
             assert_eq!(elapsed_duration(seconds), expected, "{seconds}");
         }
@@ -1086,7 +1582,7 @@ mod subagent_spinner_tests {
             assert_eq!(subagent_spinner(ms, false), *glyph);
             assert_eq!(subagent_spinner(ms + 349, false), *glyph);
             assert_eq!(glyph.width(), 1);
-            let row = format!("  {glyph} explore · task · Думает · 0↓");
+            let row = format!("  {glyph} explore · task · Thinking… · 0↓");
             let styled =
                 super::super::widgets::style_live_row(&row, &theme, ColorMode::TrueColor, ms);
             assert!(styled.starts_with(&format!("  {rose}{glyph}")));
@@ -1114,12 +1610,12 @@ mod clipboard_notice_tests {
             let notice = frame
                 .lines
                 .iter()
-                .position(|line| line.contains("Скопировано · 23 символа"))
+                .position(|line| line.contains("Copied · 23 characters"))
                 .unwrap();
             let prompt = frame
                 .lines
                 .iter()
-                .position(|line| line.contains("Спроси, или / для команд"))
+                .position(|line| line.contains("Ask or / for commands"))
                 .unwrap();
             assert!(notice > prompt);
             let before = Frame::input(
@@ -1133,15 +1629,360 @@ mod clipboard_notice_tests {
             );
             assert_eq!(frame.lines.len(), before.lines.len());
             assert_eq!(frame.cursor, before.cursor);
-            let styled = super::super::widgets::style_frame_row(
+            let styled = style_composer_row(
                 &frame.lines[notice],
                 &Theme::default(),
                 ColorMode::TrueColor,
+                0,
             );
-            assert!(styled.contains(&crate::theme::foreground(
-                Theme::default().rose,
+            assert!(styled.contains(&theme::foreground(
+                orange_control(ColorMode::TrueColor),
                 ColorMode::TrueColor
             )));
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod composer_status_tests {
+    use super::*;
+    use crate::theme::{RosePreset, ThemeChoice, WhiteMode};
+
+    fn status() -> Status {
+        Status {
+            model: "fixture".into(),
+            effort: Some("high".into()),
+            permission: "DEFAULT".into(),
+            branch: "main".into(),
+            busy: true,
+            elapsed_secs: 127,
+            elapsed_millis: 127_000,
+            turn_output: 1_500,
+            output_estimated: true,
+            context_percent: Some(50.0),
+            ..Status::default()
+        }
+    }
+
+    #[test]
+    fn compact_activity_does_not_move_the_original_input_or_footer() {
+        let editor = Editor::default();
+        for (width, height) in [(25, 5), (42, 12), (104, 24), (160, 40)] {
+            let mut status = status();
+            let thinking = Frame::input(&editor, &status, width, height);
+            status.tool_activity = Some("Reading files · 2/4".into());
+            status.activity = super::super::statusbar::TurnActivity::Tools;
+            let tools = Frame::input(&editor, &status, width, height);
+            status.retry_notice = Some("Reconnecting… · 2/4 · 3s".into());
+            let retry = Frame::input(&editor, &status, width, height);
+            assert!(thinking.lines[0].contains("Still thinking"));
+            assert!(tools.lines[0].contains("Working"));
+            assert!(!tools.lines[0].contains("Reading files"));
+            assert!(retry.lines[0].contains("Reconnecting"));
+            assert_eq!(thinking.cursor, tools.cursor);
+            assert_eq!(tools.cursor, retry.cursor);
+            assert_eq!(thinking.lines[1..], tools.lines[1..]);
+            assert_eq!(tools.lines[1..], retry.lines[1..]);
+            assert!(retry.lines.len() <= height);
+            assert!(retry.lines.iter().all(|l| l.width() <= width));
+            for frame in [&thinking, &tools, &retry] {
+                assert_eq!(
+                    frame.activity_index(0, frame.input_outline(0).unwrap().0),
+                    Some(0)
+                );
+                assert!(frame.lines[0].width() <= width.min(60));
+                assert!(!frame.lines[0].ends_with(' '));
+                assert!(!frame.lines[0].contains("Reading files"));
+                assert!(!frame.lines[0].contains("Ctrl+G"));
+            }
+        }
+    }
+
+    #[test]
+    fn activity_uses_color_only_for_text_and_keeps_real_alerts() {
+        for preset in [RosePreset::Rose, RosePreset::Black] {
+            let theme = Theme::from_choice(ThemeChoice {
+                preset,
+                white: WhiteMode::Pure,
+            });
+            let style = theme.transcript_chrome();
+            let mut status = status();
+            status.tool_activity = Some("Reading files · 2/4".into());
+            let line = activity_row(&status, 80, false).unwrap();
+            let styled = style_activity_row(&line, &theme, ColorMode::TrueColor);
+            assert!(styled.starts_with(&format!(
+                " {}",
+                theme::foreground(style.accent, ColorMode::TrueColor)
+            )));
+            assert!(!styled.contains("[48;"));
+            assert_eq!(super::super::widgets::unstyled(&styled), line);
+            assert_eq!(style_activity_row(&line, &theme, ColorMode::None), line);
+
+            status.tool_activity = Some("Bash failed".into());
+            let failed = activity_row(&status, 80, false).unwrap();
+            let failed = style_activity_row(&failed, &theme, ColorMode::TrueColor);
+            assert!(!failed.contains("Bash"));
+            assert!(!failed.contains(&theme::foreground(theme.error, ColorMode::TrueColor)));
+            status.retry_notice = Some("Reconnecting… · 2/4".into());
+            let retry = activity_row(&status, 80, false).unwrap();
+            let retry = style_activity_row(&retry, &theme, ColorMode::TrueColor);
+            assert!(retry.contains(&theme::foreground(theme.warn, ColorMode::TrueColor)));
+            assert!(!retry.contains("Bash"));
+        }
+    }
+
+    #[test]
+    fn short_activity_rotates_and_escalates_using_the_actual_phase_clock() {
+        use super::super::statusbar::TurnActivity;
+        let mut status = Status {
+            busy: true,
+            output: 9_999,
+            ..Status::default()
+        };
+        for (elapsed, label) in [
+            (0, "Thinking"),
+            (3_000, "Considering"),
+            (6_000, "Working it out"),
+            (10_000, "Still thinking"),
+        ] {
+            status.elapsed_millis = elapsed;
+            let row = activity_row(&status, 80, false).unwrap();
+            assert!(row.starts_with(&format!(" ✶ {label}…")));
+            assert!(row.contains(&format!("{}s", elapsed / 1000)));
+            assert!(!row.contains("tokens"));
+        }
+        status.activity = TurnActivity::Responding;
+        status.turn_output = 82;
+        status.output_estimated = true;
+        status.turn_output_estimated = true;
+        assert_eq!(
+            activity_row(&status, 80, false).as_deref(),
+            Some(" ✶ Writing… · 10s · ~82 tokens")
+        );
+        status.turn_output_estimated = false;
+        assert!(activity_row(&status, 80, false)
+            .unwrap()
+            .ends_with(" · 82 tokens"));
+    }
+
+    #[test]
+    fn background_hint_is_shown_only_for_detachable_foreground_work() {
+        let mut status = Status {
+            busy: true,
+            activity: super::super::statusbar::TurnActivity::Tools,
+            ..Status::default()
+        };
+        assert_eq!(
+            activity_row(&status, 80, false).as_deref(),
+            Some(" ✶ Working… · 0s")
+        );
+        status.can_background = true;
+        assert_eq!(
+            activity_row(&status, 80, false).as_deref(),
+            Some(" ✶ Working… · 0s · Ctrl+G to background")
+        );
+        assert_eq!(
+            activity_row(&status, 24, true).as_deref(),
+            Some(" * Working... | Ctrl+G")
+        );
+        status.retry_notice = Some("Reconnecting… · attempt 2/5".into());
+        assert_eq!(
+            activity_row(&status, 80, false).as_deref(),
+            Some(" ! Reconnecting…")
+        );
+        status.retry_notice = None;
+        status.busy = false;
+        assert!(activity_row(&status, 80, false).is_none());
+    }
+
+    #[test]
+    fn upper_command_menu_uses_warm_ink_without_changing_its_text() {
+        let theme = Theme::default();
+        let mode = ColorMode::TrueColor;
+        let row = " › /usage    Show usage";
+        let actual = style_slash_popup_choice(row, &theme, mode).unwrap_or_default();
+        assert_eq!(super::super::widgets::unstyled(&actual), row);
+        assert!(actual.contains(&format!(
+            "{}› /usage",
+            theme::foreground(theme.transcript_chrome().accent, mode)
+        )));
+        assert!(!actual.contains(&theme::foreground(theme.rose, mode)));
+    }
+
+    #[test]
+    fn only_token_arrows_get_the_green_counter_ink() {
+        let mut status = status();
+        status.input = 3_400;
+        status.output = 1_500;
+        for preset in [RosePreset::Rose, RosePreset::Black] {
+            let theme = Theme::from_choice(ThemeChoice {
+                preset,
+                ..ThemeChoice::default()
+            });
+            for width in [23, 38, 78, 120] {
+                let footer = composer_footer(&status, width, false, None);
+                assert!(footer.starts_with(" Shift+End"));
+                assert!(width == 23 || footer.contains(" high"));
+                assert!(!footer.contains('✿'));
+                for (mode, ink) in [
+                    (ColorMode::TrueColor, theme.ok),
+                    (ColorMode::Ansi16, Rgb(0, 255, 0)),
+                ] {
+                    let styled = style_composer_row(&footer, &theme, mode, 0);
+                    let green = theme::foreground(ink, mode);
+                    let muted = theme::foreground(theme.tool_chrome().muted, mode);
+                    assert!(styled.contains(&format!("3.4k{green}↑{muted} ~1.5k{green}↓{muted}")));
+                    assert!(!styled.contains(&format!("{green}3.4k")));
+                    assert_eq!(super::super::widgets::unstyled(&styled), footer);
+                }
+                assert_eq!(
+                    style_composer_row(&footer, &theme, ColorMode::None, 0),
+                    footer
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn essential_service_notices_use_muted_ink_without_changing_their_text() {
+        let editor = Editor::default();
+        for width in [22, 38, 78, 120] {
+            let frame = Frame::input(
+                &editor,
+                &Status {
+                    toast: Some("Couldn't save the selected provider.".into()),
+                    ..Status::default()
+                },
+                width,
+                16,
+            );
+            let row = frame
+                .lines
+                .iter()
+                .find(|row| row.starts_with(" ! "))
+                .unwrap();
+            assert!(row.width() <= width);
+            for preset in [RosePreset::Rose, RosePreset::Black] {
+                let theme = Theme::from_choice(ThemeChoice {
+                    preset,
+                    ..ThemeChoice::default()
+                });
+                for mode in [
+                    ColorMode::TrueColor,
+                    ColorMode::Indexed256,
+                    ColorMode::Ansi16,
+                    ColorMode::None,
+                ] {
+                    let styled = style_composer_row(row, &theme, mode, 0);
+                    assert_eq!(super::super::widgets::unstyled(&styled), *row);
+                    assert!(!styled.contains("\x1b[48;"));
+                    if mode == ColorMode::TrueColor {
+                        assert!(
+                            styled.contains(&theme::foreground(theme.tool_chrome().muted, mode))
+                        );
+                        assert!(!styled.contains(&theme::foreground(theme.text, mode)));
+                    }
+                    if mode == ColorMode::Ansi16 {
+                        assert!(styled.contains("\x1b[90m"));
+                    }
+                    if mode == ColorMode::None {
+                        assert_eq!(styled, *row);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn activity_cannot_style_a_matching_hint_below_the_composer() {
+        let editor = Editor::default();
+        let idle = Status {
+            toast: Some(" ✶ Working…".into()),
+            ..Status::default()
+        };
+        let frame = Frame::input(&editor, &idle, 80, 24);
+        assert!(frame.lines.iter().any(|row| row == " !  ✶ Working…"));
+        assert_eq!(
+            frame.activity_index(0, frame.input_outline(0).unwrap().0),
+            None
+        );
+    }
+
+    #[test]
+    fn only_existing_left_prompt_accents_change_and_black_is_unchanged() {
+        let mut editor = Editor::default();
+        editor.set_text("/help › text\nеще текст");
+        for preset in [RosePreset::Rose, RosePreset::Black] {
+            let theme = Theme::from_choice(ThemeChoice {
+                preset,
+                white: WhiteMode::Pure,
+            });
+            let mode = ColorMode::TrueColor;
+            let frame = Frame::input(&editor, &status(), 80, 24);
+            let (top, bottom) = frame.input_outline(0).unwrap();
+            let from = theme::foreground(theme.rose, mode);
+            let to = theme::foreground(theme.transcript_chrome().accent, mode);
+            for (index, row) in frame.lines.iter().enumerate() {
+                let base = style_composer_row(row, &theme, mode, 0);
+                if index == top || index == bottom {
+                    let actual = style_prompt_accent(row, true, &theme, mode, 0);
+                    let expected = if preset == RosePreset::Black {
+                        base
+                    } else {
+                        base.replacen(&from, &to, 4)
+                    };
+                    assert_eq!(actual, expected);
+                } else if index == top + 1 {
+                    let actual = style_prompt_accent(row, false, &theme, mode, 0);
+                    let expected = if preset == RosePreset::Black {
+                        base
+                    } else {
+                        base.replacen(&format!("{from}›"), &format!("{to}›"), 1)
+                    };
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn footer_skips_empty_telemetry_and_keeps_real_counts() {
+        let mut status = status();
+        status.input = 3_400;
+        status.output = 1_500;
+        let idle = composer_metrics(&status, 100);
+        assert!(idle.contains("3.4k↑ ~1.5k↓"));
+        assert!(idle.contains("ctx "));
+        assert!(!idle.contains("cache 0"));
+        assert!(!idle.contains("—"));
+        status.cache_read = 273;
+        status.tokens_per_second = Some(8.7);
+        let busy = composer_metrics(&status, 100);
+        assert!(busy.contains("cache 273"));
+        assert!(busy.contains("8.7 tok/s"));
+        assert_eq!(busy.width(), 100);
+    }
+
+    #[test]
+    fn latest_hint_stays_put_with_or_without_scroll_and_when_idle() {
+        let editor = Editor::default();
+        let mut status = status();
+        status.busy = false;
+        for width in [23, 38, 78, 120] {
+            let following = Frame::input_with_scroll(&editor, &status, width, 16, false);
+            let history = Frame::input_with_scroll(&editor, &status, width, 16, true);
+            let footer = history
+                .lines
+                .iter()
+                .find(|line| line.contains("Shift+End"))
+                .unwrap();
+            assert!(footer.starts_with(" Shift+End"));
+            assert!(footer.width() <= width);
+            assert_eq!(following, history);
+            if width >= 70 {
+                assert!(footer.contains("ctx "));
+            }
         }
     }
 }

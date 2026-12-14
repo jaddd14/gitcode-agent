@@ -52,9 +52,16 @@ fn stream_json_events_completions_and_doctor_work() {
             .unwrap();
     assert_eq!(prompts, vec!["first", "second"]);
 
-    for sh in ["bash", "zsh", "fish"] {
+    for (sh, print_option) in [
+        ("bash", "--print"),
+        ("zsh", "--print"),
+        ("fish", "-l print"),
+    ] {
         let script = generate_completions(sh).unwrap();
         assert!(script.contains("gitcode"));
+        assert!(script.contains(print_option));
+        assert!(script.contains("mcp update"));
+        assert!(!script.contains("--prompt") && !script.contains("-l prompt"));
     }
     assert!(generate_completions("csh").is_err());
 

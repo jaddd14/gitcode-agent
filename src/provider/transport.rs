@@ -3,6 +3,7 @@
 use super::{
     anthropic,
     canonical::{Event, Request},
+    registry::{apply_chat_quirks, Quirks},
     retry::{retry_after, Policy},
     sse::Decoder,
 };
@@ -11,6 +12,142 @@ use crate::{config::Protocol, credentials::Secret};
 use futures_util::StreamExt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
+
+// A closed vocabulary prevents unknown names, filenames and opaque strings
+// from being replayed for optional titles, even when they do not look secret.
+pub(crate) fn safe_title_word(word: &str) -> bool {
+    matches!(
+        word.to_lowercase().as_str(),
+        "a" | "an"
+            | "and"
+            | "for"
+            | "of"
+            | "on"
+            | "the"
+            | "to"
+            | "with"
+            | "account"
+            | "agent"
+            | "api"
+            | "architecture"
+            | "automation"
+            | "build"
+            | "camping"
+            | "change"
+            | "chat"
+            | "community"
+            | "compare"
+            | "comparison"
+            | "configuration"
+            | "connection"
+            | "database"
+            | "design"
+            | "determine"
+            | "documentation"
+            | "editor"
+            | "error"
+            | "event"
+            | "example"
+            | "explain"
+            | "failure"
+            | "file"
+            | "files"
+            | "fix"
+            | "garden"
+            | "gardening"
+            | "group"
+            | "guide"
+            | "implement"
+            | "installation"
+            | "investigate"
+            | "investigation"
+            | "itinerary"
+            | "language"
+            | "lesson"
+            | "local"
+            | "maintain"
+            | "memory"
+            | "migration"
+            | "note"
+            | "notes"
+            | "organize"
+            | "outdoor"
+            | "plan"
+            | "planning"
+            | "prepare"
+            | "project"
+            | "provider"
+            | "query"
+            | "release"
+            | "repair"
+            | "report"
+            | "restore"
+            | "retired"
+            | "review"
+            | "schedule"
+            | "session"
+            | "setup"
+            | "solution"
+            | "support"
+            | "switch"
+            | "terminal"
+            | "test"
+            | "tests"
+            | "tour"
+            | "travel"
+            | "troubleshooting"
+            | "update"
+            | "upgrade"
+            | "verify"
+            | "visit"
+            | "volunteer"
+            | "volunteers"
+            | "welcoming"
+            | "работа"
+            | "проект"
+            | "проектом"
+            | "разработка"
+            | "исправление"
+            | "проверка"
+            | "разбор"
+            | "анализ"
+            | "сборка"
+            | "тесты"
+            | "настройка"
+            | "настройки"
+            | "интерфейс"
+            | "терминал"
+            | "терминала"
+            | "документация"
+            | "обновление"
+            | "проблема"
+            | "ошибка"
+            | "ошибки"
+            | "решение"
+            | "восстановление"
+            | "план"
+            | "подготовка"
+            | "обзор"
+            | "маршрут"
+            | "путешествие"
+            | "поездка"
+            | "сад"
+            | "экскурсия"
+            | "встреча"
+            | "команда"
+            | "волонтёры"
+            | "волонтёров"
+            | "сессия"
+            | "память"
+            | "контекст"
+            | "в"
+            | "на"
+            | "для"
+            | "по"
+            | "и"
+            | "при"
+    )
+}
 
 /// Status used to schedule a retry for a request that hit its deadline.
 const TIMEOUT_STATUS: u16 = 408;
@@ -77,6 +214,30 @@ impl WireStream {
     }
 }
 
+/// Parse an API root without accepting embedded credentials or ambiguous suffixes.
+pub fn parse_base_url(base_url: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(base_url).map_err(|_| "invalid provider URL")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "provider URL must use HTTP(S) without embedded credentials, query, or fragment".into(),
+        );
+    }
+    Ok(url)
+}
+
+fn official_api(url: &reqwest::Url, host: &str) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some(host)
+        && url.port().is_none()
+        && matches!(url.path().trim_end_matches('/'), "" | "/v1")
+}
+
 /// Cancellation-safe Messages client; dropping its request future closes the stream.
 #[derive(Clone)]
 pub struct Client {
@@ -84,15 +245,32 @@ pub struct Client {
     endpoint: String,
     secret: Option<Secret>,
     bearer: bool,
+    legacy_models_auth: bool,
     timeout: Duration,
     retry: Policy,
     protocol: Protocol,
+    official_anthropic: bool,
+    official_openai: bool,
+    chat_quirks: Quirks,
     effort: Option<String>,
     prompt_cache: bool,
     cache_key: Option<String>,
 }
 
 impl Client {
+    /// Redact the current provider credential before a local command preview.
+    pub(crate) fn redact_preview(&self, text: &str) -> String {
+        match self
+            .secret
+            .as_ref()
+            .map(Secret::expose)
+            .filter(|value| !value.is_empty())
+        {
+            Some(value) => text.replace(value, "[redacted]"),
+            None => text.to_owned(),
+        }
+    }
+
     /// Construct an endpoint client without making a network call.
     pub fn new(
         base_url: &str,
@@ -111,13 +289,18 @@ impl Client {
         timeout: Duration,
         protocol: Protocol,
     ) -> Result<Self, String> {
-        let url = reqwest::Url::parse(base_url).map_err(|_| "invalid provider URL")?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err("provider URL must use HTTP(S) without embedded credentials".into());
-        }
+        let url = parse_base_url(base_url)?;
+        let official_anthropic = official_api(&url, "api.anthropic.com");
+        let official_openai = official_api(&url, "api.openai.com");
+        let path = url.path().trim_end_matches('/');
+        let suffix = match protocol {
+            Protocol::Anthropic if path.ends_with("/v1") => "/messages",
+            Protocol::Anthropic => "/v1/messages",
+            Protocol::OpenaiChat if path.is_empty() && official_openai => "/v1/chat/completions",
+            Protocol::OpenaiChat => "/chat/completions",
+            Protocol::OpenaiResponses if path.is_empty() && official_openai => "/v1/responses",
+            Protocol::OpenaiResponses => "/responses",
+        };
         let mut nonce = [0_u8; 16];
         let cache_key = getrandom::fill(&mut nonce)
             .ok()
@@ -128,20 +311,16 @@ impl Client {
             .map_err(|_| "cannot initialize HTTP client")?;
         Ok(Self {
             http,
-            endpoint: format!(
-                "{}{}",
-                base_url.trim_end_matches('/'),
-                match protocol {
-                    Protocol::Anthropic => "/v1/messages",
-                    Protocol::OpenaiChat => "/chat/completions",
-                    Protocol::OpenaiResponses => "/responses",
-                }
-            ),
+            endpoint: format!("{}{suffix}", url.as_str().trim_end_matches('/')),
             secret,
             bearer,
+            legacy_models_auth: protocol == Protocol::Anthropic && !official_anthropic && !bearer,
             timeout,
             retry: Policy::default(),
             protocol,
+            official_anthropic,
+            official_openai,
+            chat_quirks: Quirks::default(),
             effort: None,
             prompt_cache: true,
             cache_key,
@@ -151,6 +330,16 @@ impl Client {
     /// Enable or disable cache hints on supported official endpoints.
     pub fn set_prompt_cache(&mut self, enabled: bool) {
         self.prompt_cache = enabled;
+    }
+
+    /// Override compatibility settings for a Chat Completions relay.
+    pub fn set_chat_quirks(&mut self, quirks: Quirks) {
+        self.chat_quirks = quirks;
+    }
+
+    /// Enforce an explicitly selected auth mode on the model catalog as well.
+    pub fn disable_legacy_models_auth(&mut self) {
+        self.legacy_models_auth = false;
     }
 
     /// Set the requested reasoning effort for subsequent requests; `None` uses the provider default.
@@ -166,6 +355,68 @@ impl Client {
     /// Currently selected reasoning effort, if explicitly set.
     pub fn effort(&self) -> Option<&str> {
         self.effort.as_deref()
+    }
+
+    pub(crate) fn prepare_title_request(&self, prompt: &str) -> Option<(Self, String)> {
+        let prompt = prompt.trim();
+        if prompt.len() > 520
+            || prompt.split_whitespace().count() < 8
+            || prompt.chars().any(|c| c.is_control() && c != '\n')
+            || prompt.contains(['/', '@', ':', '=', '`', '\\', '{', '}', '[', ']'])
+            || crate::credentials::redact(prompt, self.secret.as_slice()) != prompt
+        {
+            return None;
+        }
+        if std::env::vars().any(|(key, value)| {
+            let key = key.to_ascii_uppercase();
+            value.len() >= 8
+                && ["KEY", "TOKEN", "SECRET", "PASSWORD"]
+                    .iter()
+                    .any(|part| key.contains(part))
+                && prompt.contains(&value)
+        }) {
+            return None;
+        }
+        let sensitive = [
+            "password",
+            "passphrase",
+            "secret",
+            "credential",
+            "credentials",
+            "пароль",
+            "пароля",
+            "секрет",
+            "секрета",
+            "токен",
+            "token",
+            "api_key",
+            "key",
+            "ключ",
+        ];
+        if prompt
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| {
+                sensitive.contains(&word.to_lowercase().as_str())
+                    || word.len() > 28
+                    || (word.len() > 10 && word.bytes().any(|c| c.is_ascii_digit()))
+            })
+        {
+            return None;
+        }
+        let generic_words: Vec<_> = prompt
+            .split_whitespace()
+            .map(|word| word.trim_matches(['.', ',', '!', '?', ';', '(', ')']))
+            .filter(|word| safe_title_word(word))
+            .map(str::to_lowercase)
+            .collect();
+        if generic_words.len() < 3 {
+            return None;
+        }
+        let mut client = self.clone();
+        client.retry.retries = 0;
+        client.set_prompt_cache(false);
+        let _ = client.set_effort(None);
+        Some((client, generic_words.join(" ")))
     }
 
     /// Cache markers apply to any Anthropic-compatible endpoint, including
@@ -186,7 +437,30 @@ impl Client {
             _ => return None,
         };
         let budget = max_tokens / share;
-        (budget >= 1_024).then_some(budget.min(max_tokens.saturating_sub(1)))
+        let budget = budget.min(max_tokens.saturating_sub(1));
+        (budget >= 1_024).then_some(budget)
+    }
+
+    fn authenticate(
+        &self,
+        request: reqwest::RequestBuilder,
+        bearer: bool,
+    ) -> Result<reqwest::RequestBuilder, String> {
+        let request = if self.protocol == Protocol::Anthropic {
+            request.header("anthropic-version", "2023-06-01")
+        } else {
+            request
+        };
+        let Some(secret) = self.secret.as_ref() else {
+            return Ok(request);
+        };
+        if bearer {
+            return Ok(request.bearer_auth(secret.expose()));
+        }
+        let mut key = reqwest::header::HeaderValue::from_str(secret.expose())
+            .map_err(|_| "invalid provider credential header")?;
+        key.set_sensitive(true);
+        Ok(request.header("x-api-key", key))
     }
 
     /// Fetch every model advertised for the current endpoint and credential.
@@ -217,36 +491,32 @@ impl Client {
         let mut bearer = self.bearer;
         loop {
             if visited.len() >= 1000 || !visited.insert(next.as_str().to_owned()) {
-                return Err("pagination модели повторяется или превышен лимит страниц".into());
+                return Err("The model catalog repeated a page or exceeded the page limit".into());
             }
-            let send = |bearer: bool| {
-                let mut request = self
-                    .http
-                    .get(next.clone())
-                    .timeout(self.timeout.min(Duration::from_secs(15)))
-                    .header("anthropic-version", "2023-06-01");
-                if let Some(secret) = &self.secret {
-                    request = if bearer {
-                        request.bearer_auth(secret.expose())
-                    } else {
-                        request.header("x-api-key", secret.expose())
-                    };
+            let send = |bearer| {
+                let url = next.clone();
+                async move {
+                    self.authenticate(self.http.get(url), bearer)?
+                        .timeout(self.timeout.min(Duration::from_secs(15)))
+                        .send()
+                        .await
+                        .map_err(|_| "Could not connect to the provider".to_owned())
                 }
-                request.send()
             };
-            let mut response = send(bearer)
-                .await
-                .map_err(|_| "не удалось подключиться к провайдеру")?;
-            // Some Anthropic-compatible relays use bearer authentication for /v1/models.
-            if !bearer && matches!(response.status().as_u16(), 401 | 403) && self.secret.is_some() {
+            let mut response = send(bearer).await?;
+            // Legacy relay profiles may accept x-api-key for Messages but Bearer
+            // for the catalog. Only a legacy automatic profile can negotiate this.
+            if self.legacy_models_auth
+                && !bearer
+                && self.secret.is_some()
+                && matches!(response.status().as_u16(), 401 | 403)
+            {
                 bearer = true;
-                response = send(true)
-                    .await
-                    .map_err(|_| "не удалось подключиться к провайдеру")?;
+                response = send(bearer).await?;
             }
             if !response.status().is_success() {
                 return Err(format!(
-                    "провайдер вернул HTTP {}",
+                    "Provider returned HTTP {}",
                     response.status().as_u16()
                 ));
             }
@@ -255,25 +525,25 @@ impl Client {
                 .content_length()
                 .is_some_and(|size| size > MAX_RESPONSE as u64)
             {
-                return Err("список моделей слишком велик".into());
+                return Err("The model catalog exceeds the size limit".into());
             }
             let mut bytes = Vec::new();
             let mut stream = response.bytes_stream();
             while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|_| "ошибка чтения списка моделей")?;
+                let chunk = chunk.map_err(|_| "Could not read the model catalog")?;
                 if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE {
-                    return Err("список моделей слишком велик".into());
+                    return Err("The model catalog exceeds the size limit".into());
                 }
                 bytes.extend_from_slice(&chunk);
             }
             let json: serde_json::Value =
-                serde_json::from_slice(&bytes).map_err(|_| "некорректный список моделей")?;
+                serde_json::from_slice(&bytes).map_err(|_| "Invalid model catalog response")?;
             let data = json
                 .get("data")
                 .or_else(|| json.get("models"))
                 .and_then(|data| data.as_array())
                 .or_else(|| json.as_array())
-                .ok_or("провайдер не вернул список моделей")?;
+                .ok_or("The provider did not return a model catalog")?;
             let mut last = None;
             for entry in data {
                 if let Some(id) = entry
@@ -296,13 +566,13 @@ impl Client {
             {
                 let target = initial
                     .join(link)
-                    .map_err(|_| "некорректная ссылка на страницу моделей")?;
+                    .map_err(|_| "Invalid model catalog page link")?;
                 if target.origin() != initial.origin()
                     || target.path() != initial.path()
                     || !target.username().is_empty()
                     || target.password().is_some()
                 {
-                    return Err("небезопасная ссылка на страницу моделей".into());
+                    return Err("Unsafe model catalog page link".into());
                 }
                 next = target;
             } else if let Some(token) = json
@@ -319,7 +589,7 @@ impl Client {
                     .and_then(|v| v.as_str())
                     .map(str::to_owned)
                     .or(last)
-                    .ok_or("нет курсора следующей страницы моделей")?;
+                    .ok_or("The model catalog is missing the next page cursor")?;
                 next = initial.clone();
                 next.query_pairs_mut().append_pair("after_id", &cursor);
             } else {
@@ -338,31 +608,64 @@ impl Client {
         self.run_inner(request, progress).await
     }
 
-    async fn run_inner(
-        &self,
-        request: &Request,
-        progress: Option<&mpsc::Sender<Event>>,
-    ) -> Result<Vec<Event>, String> {
+    fn request_body(&self, request: &Request) -> Result<serde_json::Value, String> {
         let mut body = match self.protocol {
             Protocol::Anthropic => anthropic::encode(request, self.cache_enabled())?,
-            Protocol::OpenaiChat => openai_chat::encode(request)?,
+            Protocol::OpenaiChat => {
+                let mut body = openai_chat::encode(request)?;
+                apply_chat_quirks(
+                    &mut body,
+                    &Quirks {
+                        max_completion_tokens: self.official_openai
+                            || self.chat_quirks.max_completion_tokens,
+                        ..self.chat_quirks.clone()
+                    },
+                );
+                body
+            }
             Protocol::OpenaiResponses => openai_responses::encode(request)?,
         };
         apply_cache_policy(
             &mut body,
             self.protocol,
-            self.cache_enabled(),
+            self.prompt_cache && self.official_openai,
             self.cache_key.as_deref(),
         );
-        if self.protocol == Protocol::Anthropic {
-            if let Some(budget) = self.thinking_budget(request.max_tokens) {
-                body["thinking"] = serde_json::json!({"type":"enabled","budget_tokens":budget});
-            }
-        }
         if let Some(effort) = self.effort() {
             match self.protocol {
                 Protocol::Anthropic => {
-                    body["output_config"] = serde_json::json!({"effort": effort})
+                    let model = request.model.as_str();
+                    let adaptive = [
+                        "claude-opus-4-6",
+                        "claude-opus-4-7",
+                        "claude-opus-4-8",
+                        "claude-opus-5",
+                        "claude-sonnet-4-6",
+                        "claude-sonnet-5",
+                        "claude-haiku-5",
+                        "claude-fable",
+                        "claude-mythos",
+                    ]
+                    .iter()
+                    .any(|prefix| {
+                        model == *prefix
+                            || model
+                                .strip_prefix(*prefix)
+                                .is_some_and(|tail| tail.starts_with('-'))
+                    });
+                    if adaptive {
+                        body["thinking"] = serde_json::json!({"type":"adaptive"});
+                    } else if let Some(budget) = self.thinking_budget(request.max_tokens) {
+                        body["thinking"] =
+                            serde_json::json!({"type":"enabled","budget_tokens":budget});
+                    }
+                    // Older official Sonnet/Haiku models accept a token budget but
+                    // don't implement output_config.effort. Explicit relay settings
+                    // are retained for endpoints implementing that field themselves.
+                    if !self.official_anthropic || adaptive || model.starts_with("claude-opus-4-5")
+                    {
+                        body["output_config"] = serde_json::json!({"effort": effort});
+                    }
                 }
                 Protocol::OpenaiChat => body["reasoning_effort"] = serde_json::json!(effort),
                 Protocol::OpenaiResponses => {
@@ -370,25 +673,26 @@ impl Client {
                 }
             }
         }
+        Ok(body)
+    }
+
+    async fn run_inner(
+        &self,
+        request: &Request,
+        progress: Option<&mpsc::Sender<Event>>,
+    ) -> Result<Vec<Event>, String> {
+        let body = self.request_body(request)?;
         // A deadline that ended the retry loop decides the reported reason: a stalled
         // generation must not surface as an unrelated connection failure.
         let mut timed_out = false;
         for attempt in 0..=self.retry.retries {
-            let mut builder = self
-                .http
-                .post(&self.endpoint)
-                .header("anthropic-version", "2023-06-01")
+            let builder = self
+                .authenticate(self.http.post(&self.endpoint), self.bearer)?
                 .json(&body);
-            if let Some(secret) = &self.secret {
-                builder = if self.bearer {
-                    builder.bearer_auth(secret.expose())
-                } else {
-                    builder.header("x-api-key", secret.expose())
-                };
-            }
             // The deadline belongs to one attempt, not to the whole retry loop: a slow
             // generation is retried instead of consuming every attempt's budget at once.
-            let response = match tokio::time::timeout(self.timeout, builder.send()).await {
+            let deadline = tokio::time::Instant::now() + self.timeout;
+            let response = match tokio::time::timeout_at(deadline, builder.send()).await {
                 Ok(Ok(response)) => response,
                 Ok(Err(error)) => {
                     // Builder errors are deterministic (for example invalid auth headers).
@@ -421,7 +725,11 @@ impl Client {
                 // a conversation that is too long from an ordinary invalid request.
                 let classified = match code {
                     413 => Some(TOO_LARGE_MESSAGE),
-                    400 | 422 => classify_rejection(&self.read_error_body(response).await),
+                    400 | 422 => tokio::time::timeout_at(deadline, self.read_error_body(response))
+                        .await
+                        .ok()
+                        .as_deref()
+                        .and_then(classify_rejection),
                     _ => {
                         drop(response);
                         None
@@ -435,11 +743,15 @@ impl Client {
                 }
                 return Err(format!("provider HTTP status {code}"));
             }
-            // Existing consumers append deltas and have no reset event. Replayed
-            // attempts must therefore stay silent; their validated final result
-            // replaces the provisional first-attempt display at the caller.
+            if attempt > 0 {
+                if let Some(progress) = progress {
+                    let _ = progress.send(Event::ConnectionRestored).await;
+                }
+            }
+            // Keep the append-only delta stream backward compatible. Interactive
+            // consumers replace provisional text with the validated agent event.
             let live = if attempt == 0 { progress } else { None };
-            let read = tokio::time::timeout(self.timeout, self.read_stream(response, live)).await;
+            let read = tokio::time::timeout_at(deadline, self.read_stream(response, live)).await;
             match read {
                 Ok(Ok(events)) => return Ok(events),
                 Ok(Err((message, transient))) => {
@@ -491,8 +803,8 @@ impl Client {
             if let Some(progress) = progress {
                 let _ = progress
                     .send(Event::RetryNotice {
-                        // One-based retry number: the first retry is "1 из 3",
-                        // not "2 из 4", and never starts at a second attempt.
+                        // One-based retry number: the first retry is "1/3",
+                        // not "2/4", and never starts at a second attempt.
                         attempt: attempt.saturating_add(1),
                         max_attempts: self.retry.retries.max(1),
                         delay_ms: delay.as_millis().min(u128::from(u64::MAX)) as u64,
@@ -651,6 +963,110 @@ fn apply_cache_policy(
 #[allow(clippy::unwrap_used)]
 mod cache_policy_tests {
     use super::*;
+
+    fn request(model: &str) -> Request {
+        Request {
+            model: model.to_owned(),
+            system: "operator prompt".into(),
+            messages: vec![crate::provider::canonical::Message::text(
+                crate::provider::canonical::Role::User,
+                "hello",
+            )],
+            tools: vec![],
+            max_tokens: 32_000,
+        }
+    }
+
+    #[test]
+    fn production_request_shape_respects_official_and_relay_protocols() {
+        let mut anthropic = Client::with_protocol(
+            "https://api.anthropic.com/v1",
+            None,
+            false,
+            Duration::from_secs(2),
+            Protocol::Anthropic,
+        )
+        .unwrap();
+        assert!(anthropic.endpoint.ends_with("/v1/messages"));
+        let opus = request("claude-opus-5-5");
+        assert!(anthropic
+            .request_body(&opus)
+            .unwrap()
+            .get("thinking")
+            .is_none());
+        anthropic.set_effort(Some("medium")).unwrap();
+        let adaptive = anthropic.request_body(&opus).unwrap();
+        assert_eq!(adaptive["thinking"]["type"], "adaptive");
+        assert!(adaptive["thinking"].get("budget_tokens").is_none());
+        assert_eq!(adaptive["output_config"]["effort"], "medium");
+
+        let official = Client::with_protocol(
+            "https://api.openai.com",
+            None,
+            true,
+            Duration::from_secs(2),
+            Protocol::OpenaiChat,
+        )
+        .unwrap();
+        assert!(official.endpoint.ends_with("/v1/chat/completions"));
+        let outgoing = official.request_body(&request("o3")).unwrap();
+        assert_eq!(outgoing["max_completion_tokens"], 32_000);
+        assert!(outgoing.get("max_tokens").is_none());
+
+        let mut relay = Client::with_protocol(
+            "https://provider.example/v1",
+            None,
+            true,
+            Duration::from_secs(2),
+            Protocol::OpenaiChat,
+        )
+        .unwrap();
+        relay.set_chat_quirks(Quirks {
+            omit_stream_options: true,
+            ..Default::default()
+        });
+        let outgoing = relay.request_body(&request("relay-model")).unwrap();
+        assert_eq!(outgoing["max_tokens"], 32_000);
+        assert!(outgoing.get("stream_options").is_none());
+
+        let mut responses = Client::with_protocol(
+            "https://api.openai.com/v1",
+            None,
+            true,
+            Duration::from_secs(2),
+            Protocol::OpenaiResponses,
+        )
+        .unwrap();
+        assert!(responses.request_body(&request("model")).unwrap()["prompt_cache_key"].is_string());
+        responses.set_prompt_cache(false);
+        assert!(responses
+            .request_body(&request("model"))
+            .unwrap()
+            .get("prompt_cache_key")
+            .is_none());
+    }
+
+    #[test]
+    fn anthropic_caching_does_not_change_thinking_blocks() {
+        use crate::provider::canonical::{Content, Message, Role};
+        let mut request = request("claude-opus-5-5");
+        request.messages.push(Message {
+            role: Role::Assistant,
+            content: vec![Content::Thinking {
+                thinking: String::new(),
+                signature: Some("example-signed-block".to_owned()),
+                encrypted_content: None,
+            }],
+        });
+        let body = super::super::anthropic::encode(&request, true).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"][0]["signature"],
+            "example-signed-block"
+        );
+        assert!(body["messages"][1]["content"][0]
+            .get("cache_control")
+            .is_none());
+    }
 
     #[test]
     fn anthropic_cache_markers_live_on_blocks_not_the_request_root() {

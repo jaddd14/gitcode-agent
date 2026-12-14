@@ -95,9 +95,9 @@ pub fn frame(
     // remaining choices; notes and spacers yield first when the terminal is
     // too short to show everything.
     let choices = [
-        (Choice::UpdateNow, "1. Обновить сейчас (`gitcode update`)"),
-        (Choice::Later, "2. Позже"),
-        (Choice::SkipVersion, "3. Пропустить до следующей версии"),
+        (Choice::UpdateNow, "1. Update now (gitcode update)"),
+        (Choice::Later, "2. Later"),
+        (Choice::SkipVersion, "3. Skip this version"),
     ];
     let mut rows: Vec<(u8, String)> = vec![
         (5, String::new()),
@@ -117,9 +117,9 @@ pub fn frame(
         2,
         format!(
             "{}{}{}",
-            picker::text("  enter подтвердить ", width, theme.placeholder, mode),
+            picker::text("  Enter Confirm ", width, theme.placeholder, mode),
             picker::text("·", width, theme.placeholder, mode),
-            picker::text(" esc пропустить", width, theme.placeholder, mode),
+            picker::text(" Esc Skip", width, theme.placeholder, mode),
         ),
     ));
     let limit = height.max(1).min(rows.len());
@@ -190,10 +190,10 @@ mod tests {
         assert!(content.contains("Update available"));
         assert!(content.contains("· 0.4.0 → 0.5.0"));
         assert!(content.contains("Release notes:"));
-        assert!(content.contains("› 1. Обновить сейчас"));
-        assert!(content.contains("2. Позже"));
-        assert!(content.contains("3. Пропустить"));
-        assert!(content.contains("esc пропустить"));
+        assert!(content.contains("› 1. Update now"));
+        assert!(content.contains("2. Later"));
+        assert!(content.contains("3. Skip"));
+        assert!(content.contains("Esc Skip"));
         assert!(!content.contains('╭'));
         assert!(frame.lines.iter().all(|line| line.width() <= 100));
         // The headline sits after one blank line, as in Codex.

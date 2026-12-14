@@ -16,6 +16,21 @@ env:
   RUST_BACKTRACE: '1'
   CARGO_TERM_COLOR: always
 jobs:
+  validate-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify stable tag, Cargo version and release notes
+        run: python -I scripts/release-notes.py "$GITHUB_REF_NAME"
+  security-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: validate-release
+    uses: ./.github/workflows/security.yml
   staging:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
@@ -76,7 +91,7 @@ jobs:
             echo "| Verified by | staging smoke tests on this commit |"
           } >> "$GITHUB_STEP_SUMMARY"
   verify-release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     needs: staging
     strategy:
       fail-fast: false
@@ -93,7 +108,14 @@ jobs:
         with:
           python-version: '3.12'
       - run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
+      - name: Install tmux for required Linux reconnect tests
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tmux
       - name: Strict release quality gate
+        env:
+          GITCODE_REQUIRE_TMUX: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: bash scripts/check.sh
       - run: cargo +1.99.0 build --release --locked
       - name: Windows terminal disconnect and reconnect
@@ -107,8 +129,8 @@ jobs:
             python -I scripts/installer-smoke.py --binary target/release/gitcode
           fi
   binaries:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [staging, verify-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [validate-release, verify-release]
     strategy:
       fail-fast: false
       matrix:
@@ -136,14 +158,19 @@ jobs:
           RELEASE_TARGET: ${{ matrix.target }}
         run: |
           python -I - <<'PY'
-          import os, pathlib, tarfile, zipfile
+          import os, pathlib, subprocess, tarfile, zipfile
           target = os.environ['RELEASE_TARGET']
           windows = 'windows' in target
           dist = pathlib.Path('dist')
           dist.mkdir()
           executable = 'gitcode.exe' if windows else 'gitcode'
-          files = [(pathlib.Path('target') / target / 'release' / executable, executable),
-                   (pathlib.Path('LICENSE'), 'LICENSE'), (pathlib.Path('README.md'), 'README.md')]
+          binary = pathlib.Path('target', target, 'release', executable).resolve(strict=True)
+          commit = subprocess.check_output(['git', 'rev-parse', '--short=12', 'HEAD'], text=True).strip()
+          version = os.environ['GITHUB_REF_NAME'].removeprefix('v')
+          actual = subprocess.check_output([str(binary), '--version'], text=True).strip()
+          expected = f'gitcode {version} ({commit})'
+          assert actual == expected, f'Unexpected release executable: {actual!r} (expected {expected!r})'
+          files = [(binary, executable), (pathlib.Path('LICENSE'), 'LICENSE'), (pathlib.Path('README.md'), 'README.md')]
           stem = dist / ('gitcode-' + os.environ['GITHUB_REF_NAME'] + '-' + target)
           if windows:
               with zipfile.ZipFile(str(stem) + '.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
@@ -160,8 +187,8 @@ jobs:
           path: dist/*
           if-no-files-found: error
   linux-binaries:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [staging, verify-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [validate-release, verify-release]
     strategy:
       fail-fast: false
       matrix:
@@ -177,7 +204,7 @@ jobs:
       - name: Install build tools for the supported glibc baseline
         run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config python3
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config python3 tmux
       - uses: actions/checkout@v4
       - name: Install Rust
         run: |
@@ -189,14 +216,18 @@ jobs:
           RELEASE_TARGET: ${{ matrix.target }}
         run: |
           executable="target/$RELEASE_TARGET/release/gitcode"
-          "$executable" --version
-          python3 - "$executable" <<'PY'
-          import re, subprocess, sys
-          data = subprocess.check_output(['readelf', '--version-info', sys.argv[1]], text=True)
-          versions = [tuple(map(int, item.split('.'))) for item in re.findall(r'GLIBC_(\d+\.\d+(?:\.\d+)?)', data)]
-          assert versions and max(versions) <= (2, 35), f'Unsupported glibc requirement: {max(versions)}'
-          print('Maximum glibc requirement:', '.'.join(map(str, max(versions))))
-          PY
+          commit=$(git rev-parse --short=12 HEAD)
+          version=${GITHUB_REF_NAME#v}
+          test "$("$executable" --version)" = "gitcode $version ($commit)"
+          python3 -I scripts/check-linux-abi.py "$executable"
+      - name: Smoke-test the exact Linux distribution executable
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          export GITCODE_TEST_BINARY="$PWD/target/$RELEASE_TARGET/release/gitcode"
+          python3 -I scripts/verify-detach.py
+          python3 -I scripts/verify-existing-tmux.py
+          python3 -I scripts/installer-smoke.py --binary "$GITCODE_TEST_BINARY"
       - name: Package executable, license and README
         env:
           RELEASE_TARGET: ${{ matrix.target }}
@@ -211,8 +242,8 @@ jobs:
           path: dist/*
           if-no-files-found: error
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [staging, verify-release, binaries, linux-binaries]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [validate-release, security-release, binaries, linux-binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -231,13 +262,12 @@ jobs:
         run: sh scripts/render-installers.sh dist
       - name: Generate manifest, checksums and release notes
         run: |
+          python3 -I scripts/release-notes.py "$GITHUB_REF_NAME" > release-notes.md
           python3 -I - <<'PY'
-          import datetime, hashlib, json, os, pathlib, re, tomllib
+          import datetime, hashlib, json, os, pathlib
           dist = pathlib.Path('dist')
           tag = os.environ['GITHUB_REF_NAME']
           version = tag.removeprefix('v')
-          assert re.fullmatch(r'[0-9][0-9A-Za-z.+-]*', version), 'Invalid version tag'
-          assert tomllib.loads(pathlib.Path('Cargo.toml').read_text())['package']['version'] == version, 'Tag and Cargo version differ'
           targets = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
                      'x86_64-apple-darwin', 'aarch64-apple-darwin', 'x86_64-pc-windows-msvc')
           manifest = {'version': version, 'date': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'platforms': {}}
@@ -253,10 +283,6 @@ jobs:
           (dist / 'latest.json').write_text(json.dumps(manifest, indent=2) + '\n')
           assets = sorted(path for path in dist.iterdir() if path.is_file())
           (dist / 'SHA256SUMS').write_text(''.join(hashlib.sha256(path.read_bytes()).hexdigest() + '  ' + path.name + '\n' for path in assets))
-          text = pathlib.Path('CHANGELOG.md').read_text()
-          match = re.search(r'^## \[' + re.escape(version) + r'\][^\n]*\n(.*?)(?=^## |\Z)', text, re.M | re.S)
-          assert match, 'Missing changelog section'
-          pathlib.Path('release-notes.md').write_text(match.group(1).strip() + '\n')
           PY
           (cd dist && sha256sum --check SHA256SUMS)
       - name: Publish release

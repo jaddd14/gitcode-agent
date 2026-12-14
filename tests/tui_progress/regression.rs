@@ -157,44 +157,35 @@ fn streaming_estimates_are_replaced_by_provider_counts_without_affecting_account
 }
 
 #[test]
-fn activity_indicator_animates_and_uses_requested_colors() {
+fn activity_is_a_short_caption_not_a_band() {
     use crate::{
         theme::{self, ColorMode, Theme},
-        tui::{input::Editor, render::Frame, widgets},
+        tui::{
+            input::Editor,
+            render::{style_activity_row, Frame},
+            widgets,
+        },
     };
-    let mut status = Status {
+    let status = Status {
         busy: true,
         elapsed_secs: 562,
         turn_output: 42,
         ..Status::default()
     };
-    let first = Frame::input(&Editor::default(), &status, 80, 24)
-        .lines
-        .into_iter()
-        .find(|line| line.contains("Думаю"))
-        .unwrap();
-    status.elapsed_millis = 150;
-    let second = Frame::input(&Editor::default(), &status, 80, 24)
-        .lines
-        .into_iter()
-        .find(|line| line.contains("Думаю"))
-        .unwrap();
-    assert!(first.starts_with(" ✻ ") || first.starts_with(" * "));
-    assert_eq!(first.chars().nth(1), second.chars().nth(1));
-    assert!(first.contains("(9м 22с ·"));
+    let frame = Frame::input(&Editor::default(), &status, 100, 24);
+    let caption = frame.lines.first().unwrap();
+    assert!(matches!(
+        caption.as_str(),
+        " ✶ Thinking… · 9m 22s · 42 tokens" | " * Thinking... | 9m 22s | 42 tokens"
+    ));
     let theme = Theme::default();
-    let styled = widgets::style_live_row(&first, &theme, ColorMode::TrueColor, 0);
-    let animated = widgets::style_live_row(&second, &theme, ColorMode::TrueColor, 150);
-    assert_ne!(styled, animated);
-    assert_eq!(widgets::unstyled(&styled), widgets::unstyled(&animated));
+    let styled = style_activity_row(caption, &theme, ColorMode::TrueColor);
+    assert_eq!(widgets::unstyled(&styled), caption.as_str());
     assert!(styled.starts_with(&format!(
         " {}",
-        theme::foreground(theme.warn, ColorMode::TrueColor)
+        theme::foreground(theme.transcript_chrome().accent, ColorMode::TrueColor)
     )));
-    assert!(styled.contains(&format!(
-        "{} (",
-        theme::foreground(theme.placeholder, ColorMode::TrueColor)
-    )));
+    assert!(!styled.contains("[48;"));
 }
 
 #[test]
@@ -220,7 +211,7 @@ fn delegated_tasks_appear_below_status_divider_with_bounded_plain_rows() {
         let prompt = frame
             .lines
             .iter()
-            .position(|s| s.contains("Спроси, или / для команд"))
+            .position(|s| s.contains("Ask or / for commands"))
             .unwrap();
         let agent = frame
             .lines
@@ -252,7 +243,7 @@ fn interruption_uses_tool_marker_and_keeps_a_following_gap() {
     use crate::theme::{ColorMode, Theme};
     let rows = super::interruption_rows(&Theme::default(), ColorMode::None);
     assert!(rows[0].starts_with("● ") || rows[0].starts_with("* "));
-    assert!(rows[0].contains("Прервано."));
+    assert!(rows[0].contains("Interrupted."));
     assert_eq!(rows[1], "");
 }
 

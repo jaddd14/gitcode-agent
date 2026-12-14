@@ -42,8 +42,8 @@ fn metrics_wrap_without_clipping_at_sixty_columns() {
     ] {
         assert!(text.contains(value), "missing {value}: {text}");
     }
-    assert!(text.contains("Попадания кэша:"));
-    assert!(text.contains("Лимиты:"));
+    assert!(text.contains("Cache hit rate:"));
+    assert!(text.contains("Limits:"));
 }
 
 #[test]
@@ -55,7 +55,6 @@ fn dates_are_utc_and_cross_leap_day_and_year_boundaries() {
     ] {
         let text = render(&[entry(day, None)], "fixture", day * DAY, 4, false, 60).join("\n");
         assert!(text.contains(expected), "missing {expected}: {text}");
-        assert!(!text.contains("д1"));
     }
 }
 
@@ -65,12 +64,12 @@ fn chart_has_exact_values_and_unknown_cost_is_not_free() {
     let rows = render(&entries, "fixture", 20000 * DAY, 4, true, 60);
     let text = rows.join("\n");
     assert!(text.contains("≥$0.1250"));
-    assert!(text.contains("1 из 2 запросов"));
-    assert!(text.contains("неполная"));
+    assert!(text.contains("Unpriced requests: 1 of 2."));
+    assert!(text.contains("Cost is incomplete."));
     assert!(text.contains("0.125"));
     let unknown = render(&[entry(20000, None)], "fixture", 20000 * DAY, 0, true, 60).join("\n");
     assert!(!unknown.contains("$0.0000"));
-    assert!(unknown.contains("(неполная): —"));
+    assert!(unknown.contains("(partial): —"));
     let tokens = render(&entries, "fixture", 20000 * DAY, 0, false, 60).join("\n");
     assert!(tokens.contains("444442"));
 }
@@ -82,6 +81,9 @@ fn all_periods_and_empty_states_fit_small_viewports_with_pinned_footer() {
             for cost_chart in [false, true] {
                 let rows = render(&entries, "fixture", 20000 * DAY, period, cost_chart, 40);
                 assert!(rows.iter().all(|row| row.width() <= 40));
+                assert!(rows
+                    .iter()
+                    .all(|row| !row.chars().any(|ch| matches!(ch, '\u{0400}'..='\u{04ff}'))));
                 for height in [0, 1, 2, 11, 12, 1000] {
                     let mut scroll = usize::MAX;
                     let visible = viewport(&rows, height, &mut scroll);
@@ -89,9 +91,7 @@ fn all_periods_and_empty_states_fit_small_viewports_with_pinned_footer() {
                     if height >= 2 && rows.len() > height {
                         assert_eq!(visible.first(), rows.first());
                         assert_eq!(visible.last(), rows.last());
-                        assert!(visible
-                            .last()
-                            .is_some_and(|row| row.contains("esc закрыть")));
+                        assert!(visible.last().is_some_and(|row| row.contains("Esc close")));
                     }
                 }
                 let mut scroll = 0;

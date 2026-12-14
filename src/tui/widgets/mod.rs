@@ -171,7 +171,7 @@ pub(crate) fn style_live_row(row: &str, theme: &Theme, mode: ColorMode, elapsed_
     let row = unstyled(row);
     let activity = row.trim_start_matches(' ');
     if (activity.starts_with("▲ ") || activity.starts_with("! "))
-        && activity.contains("Переподключаюсь")
+        && (activity.contains("Переподключаюсь") || activity.contains("Reconnecting"))
     {
         let marker_start = row.len() - activity.len();
         let marker_end = marker_start + activity.chars().next().map(char::len_utf8).unwrap_or(0);
@@ -198,9 +198,7 @@ pub(crate) fn style_live_row(row: &str, theme: &Theme, mode: ColorMode, elapsed_
             reset(mode)
         );
     }
-    if (activity.starts_with("✻ ") || activity.starts_with("* "))
-        && (activity.contains("Думаю…") || activity.contains("Сжимаю контекст…"))
-    {
+    if (activity.starts_with("✻ ") || activity.starts_with("* ")) && activity.contains(" (") {
         let marker_start = row.len() - activity.len();
         let marker_end = marker_start + activity.chars().next().map(char::len_utf8).unwrap_or(0);
         let split = row.find(" (").unwrap_or(row.len());
@@ -223,14 +221,19 @@ pub(crate) fn style_live_row(row: &str, theme: &Theme, mode: ColorMode, elapsed_
             reset(mode)
         );
     }
-    if row.contains(" ток/с │ ") && row.contains(" в фоне") {
-        if let Some((before, rest)) = row.split_once(" ток/с │ ") {
-            if let Some(end) = rest.find(" в фоне") {
-                let end = end + " в фоне".len();
+    for (rate_separator, background_suffix) in [
+        (" tok/s │ ", " in background"),
+        (" tok/s | ", " in background"),
+        (" tok/s · ", " in background"),
+        // Existing transcript text is not translated.
+        (" ток/с │ ", " в фоне"),
+    ] {
+        if let Some((before, rest)) = row.split_once(rate_separator) {
+            if let Some(end) = rest.find(background_suffix) {
+                let end = end + background_suffix.len();
                 return format!(
-                    "{}{} ток/с │ {}{}{}{}{}",
+                    "{}{before}{rate_separator}{}{}{}{}{}",
                     foreground(theme.placeholder, mode),
-                    before,
                     foreground(theme.warn, mode),
                     &rest[..end],
                     foreground(theme.placeholder, mode),
@@ -256,7 +259,7 @@ pub fn style_frame_row_with_panel(
     }
     let activity = row.trim_start_matches(' ');
     if (activity.starts_with("▲ ") || activity.starts_with("! "))
-        && activity.contains("Переподключаюсь")
+        && (activity.contains("Переподключаюсь") || activity.contains("Reconnecting"))
     {
         let split = row
             .find(" · ")
@@ -282,9 +285,7 @@ pub fn style_frame_row_with_panel(
             reset(mode)
         );
     }
-    if (activity.starts_with("✻ ") || activity.starts_with("* "))
-        && (activity.contains("Думаю…") || activity.contains("Сжимаю контекст…"))
-    {
+    if (activity.starts_with("✻ ") || activity.starts_with("* ")) && activity.contains(" (") {
         let split = row.find(" (").unwrap_or(row.len());
         return format!(
             "{}{}{}{}{}",
@@ -418,11 +419,20 @@ pub fn style_frame_row_with_panel(
     let command_span = if prompt_edge {
         row.find("/")
             .filter(|&index| row[..index].trim() == "›" || row[..index].trim() == ">")
-            .map(|start| {
+            .and_then(|start| {
                 let end = row[start..]
                     .find(|c: char| c.is_whitespace() || c == '│' || c == '|')
                     .map_or(row.len(), |n| start + n);
-                (start, end)
+                let name = &row[start + 1..end];
+                (name == "new"
+                    || crate::extensibility::BUILTIN_COMMANDS
+                        .iter()
+                        .any(|command| {
+                            command.name == name
+                                || (row[end..].trim_end_matches(['│', '|']).trim().is_empty()
+                                    && command.name.starts_with(name))
+                        }))
+                .then_some((start, end))
             })
     } else {
         None
@@ -439,14 +449,14 @@ pub fn style_frame_row_with_panel(
             .sum::<usize>();
         (len > 0).then_some((bar, bar + len))
     });
-    let placeholder_start = if row.contains(" › Спроси, или / для команд")
-        || row.contains(" > Спроси, или / для команд")
-    {
-        row.find("Спроси, или / для команд")
-    } else {
-        None
-    };
-    let placeholder_end = placeholder_start.map(|start| start + "Спроси, или / для команд".len());
+    // Match old snapshots without translating user-supplied transcript text.
+    let placeholder = ["Ask or / for commands", "Спроси, или / для команд"]
+        .into_iter()
+        .find_map(|label| {
+            row.find(label)
+                .filter(|&start| row[..start].ends_with(" › ") || row[..start].ends_with(" > "))
+                .map(|start| (start, start + label.len()))
+        });
     let row_text = if header_row {
         panel_text.clone()
     } else {
@@ -472,7 +482,7 @@ pub fn style_frame_row_with_panel(
         }
         if let Some((start, end)) = command_span {
             if index == start {
-                styled.push_str(&foreground(theme.rose, mode));
+                styled.push_str(&foreground(super::render::orange_control(mode), mode));
             }
             if index == end {
                 styled.push_str(&row_text);
@@ -496,7 +506,7 @@ pub fn style_frame_row_with_panel(
                 continue;
             }
         }
-        if let (Some(start), Some(end)) = (placeholder_start, placeholder_end) {
+        if let Some((start, end)) = placeholder {
             if index == start {
                 styled.push_str(&foreground(theme.placeholder, mode));
                 styled.push_str(&row[start..end]);
@@ -707,12 +717,12 @@ mod tests {
         for width in [0, 1, 3, 50, 80, 100, 120, 200] {
             for ascii in [false, true] {
                 let rows = Frame {
-                    title: "Команды",
+                    title: "Commands",
                     footer: "DEFAULT · shift+tab",
                     glyphs: Glyphs { ascii },
                 }
                 .render(
-                    &[" › Спроси, или / для команд 界".into(), "x".repeat(300)],
+                    &[" › Ask or / for commands 界".into(), "x".repeat(300)],
                     width,
                 );
                 assert!(rows.iter().all(|row| row.width() == width));
@@ -731,7 +741,7 @@ mod tests {
         for row in [
             "ctx ▮▮▮▯▯▯▯▯▯▯ │ main",
             "ctx ###------- │ main",
-            "12 ток/с │ 1 в фоне │ ctx ▮▮▮▯▯▯▯▯▯▯ │ main",
+            "12 tok/s │ 1 in background │ ctx ▮▮▮▯▯▯▯▯▯▯ │ main",
         ] {
             for mode in [
                 ColorMode::TrueColor,
@@ -780,8 +790,8 @@ mod tests {
         assert!(typed.contains(&format!("{rose}›{text} text")));
         assert!(typed.contains(&format!("{}│", foreground(theme.border, mode))));
         assert!(typed.ends_with(reset(mode)));
-        let placeholder = style_frame_row(" › Спроси, или / для команд │", &theme, mode);
-        assert!(placeholder.contains(&format!("{}Спроси", foreground(theme.placeholder, mode))));
+        let placeholder = style_frame_row(" › Ask or / for commands │", &theme, mode);
+        assert!(placeholder.contains(&format!("{}Ask", foreground(theme.placeholder, mode))));
         let divider = style_frame_row("│  ───────  │", &theme, mode);
         assert_eq!(unstyled(&divider), "│  ───────  │");
         assert!(divider.contains(&format!("{}─", foreground(theme.border, mode))));
@@ -805,7 +815,7 @@ mod tests {
             };
             for width in 4..90 {
                 let body = vec![
-                    "  › Спроси, или / для команд  ".into(),
+                    "  › Ask or / for commands  ".into(),
                     format!("  {}  ", if ascii { "-----" } else { "─────" }),
                 ];
                 let plain_rows = frame.render(&body, width);
@@ -830,9 +840,9 @@ mod tests {
         assert!(styled.contains(&format!("{}  ordinary content  ", default_foreground(mode))));
         let styled = style_frame_row("│  ─────  │", &theme, mode);
         assert!(styled.contains(&foreground(theme.border, mode)));
-        let styled = style_frame_row("│  › Спроси, или / для команд  │", &theme, mode);
+        let styled = style_frame_row("│  › Ask or / for commands  │", &theme, mode);
         assert!(styled.contains(&foreground(theme.placeholder, mode)));
-        let styled = style_frame_row("│  literal Спроси, или / для команд  │", &theme, mode);
+        let styled = style_frame_row("│  literal Ask or / for commands  │", &theme, mode);
         assert!(!styled.contains(&foreground(theme.placeholder, mode)));
     }
 
@@ -858,18 +868,10 @@ mod tests {
     fn retry_notice_uses_warm_amber_accent_and_panel_text() {
         let theme = Theme::default();
         let mode = ColorMode::TrueColor;
-        let styled = style_live_row(
-            "▲ Переподключаюсь · попытка 1/3 · через 2с",
-            &theme,
-            mode,
-            0,
-        );
+        let styled = style_live_row("▲ Reconnecting · attempt 1/3 · in 2s", &theme, mode, 0);
         assert!(styled.starts_with(&foreground(theme.warn, mode)));
         assert!(styled.contains(&foreground(theme.panel_text, mode)));
-        assert_eq!(
-            unstyled(&styled),
-            "▲ Переподключаюсь · попытка 1/3 · через 2с"
-        );
+        assert_eq!(unstyled(&styled), "▲ Reconnecting · attempt 1/3 · in 2s");
     }
 
     #[test]
@@ -878,6 +880,6 @@ mod tests {
         assert_eq!(ellipsis("abcdef", 0, false), "");
         assert_eq!(progress(0.5, 6, Glyphs { ascii: true }), "###---");
         assert_eq!(progress(f64::NAN, 3, Glyphs { ascii: true }), "---");
-        assert_eq!(key_hints(&[("esc", "закрыть")], 40), "[esc] закрыть");
+        assert_eq!(key_hints(&[("esc", "close")], 40), "[esc] close");
     }
 }

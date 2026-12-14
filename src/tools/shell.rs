@@ -383,7 +383,7 @@ fn authorize(engine: &Engine, command: &str, shell: &crate::platform::Shell) -> 
     }
 }
 
-/// A background job that finished on its own, reported without polling.
+/// Terminal outcome of a supervised shell job.
 #[derive(Debug, Clone)]
 pub struct CompletedJob {
     /// Captured output.
@@ -392,6 +392,8 @@ pub struct CompletedJob {
     pub exit_code: Option<i32>,
     /// Whether the deadline expired.
     pub timed_out: bool,
+    /// Whether the owner cancelled the job.
+    pub cancelled: bool,
     /// Whether output exceeded the capture limit.
     pub truncated: bool,
     /// Worker failure, if any.
@@ -505,38 +507,37 @@ impl Session {
             capture.clone(),
         );
         let task_capture = capture.clone();
-        let task_watch = watch.clone();
         let task = tokio::spawn(async move {
-            let result = tokio::select! {
-                result = session.run(&engine, &command, timeout, shared) => result,
-                _ = cancelled => Err("shell job cancelled; active session reset".into()),
+            let (result, cancelled) = tokio::select! {
+                biased;
+                result = session.run(&engine, &command, timeout, shared) => (result, false),
+                _ = cancelled => (Err("shell job cancelled; active session reset".into()), true),
             };
-            let bytes = task_capture
-                .lock()
-                .map(|capture| String::from_utf8_lossy(&capture.bytes).into_owned())
-                .unwrap_or_default();
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             let completed = match &result {
                 Ok(output) => CompletedJob {
-                    output: bytes,
+                    output: output.output.clone(),
                     exit_code: output.exit_code,
                     timed_out: output.timed_out,
+                    cancelled: false,
                     truncated: output.truncated,
                     error: None,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    elapsed_ms,
                 },
-                Err(error) => CompletedJob {
-                    output: bytes,
-                    exit_code: None,
-                    timed_out: false,
-                    truncated: task_capture
-                        .lock()
-                        .map(|capture| capture.truncated)
-                        .unwrap_or(false),
-                    error: Some(error.clone()),
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                },
+                Err(error) => {
+                    let capture = task_capture.lock().unwrap_or_else(|e| e.into_inner());
+                    CompletedJob {
+                        output: String::from_utf8_lossy(&capture.bytes).into_owned(),
+                        exit_code: None,
+                        timed_out: false,
+                        cancelled,
+                        truncated: capture.truncated,
+                        error: Some(error.clone()),
+                        elapsed_ms,
+                    }
+                }
             };
-            let _ = task_watch.send(Some(completed));
+            let _ = watch.send(Some(completed));
             result
         });
         Ok(Job {
@@ -545,7 +546,6 @@ impl Session {
             task: Some(task),
             result: None,
             completed: watch_rx,
-            _notify: watch,
         })
     }
 
@@ -681,15 +681,21 @@ pub struct Job {
     result: Option<Result<Output, String>>,
     /// Fires once when the worker finishes, carrying the captured outcome.
     completed: tokio::sync::watch::Receiver<Option<CompletedJob>>,
-    _notify: tokio::sync::watch::Sender<Option<CompletedJob>>,
 }
 impl Job {
     /// Receiver that resolves with the outcome as soon as the job ends.
     pub fn completion_watch(&self) -> tokio::sync::watch::Receiver<Option<CompletedJob>> {
         self.completed.clone()
     }
+    /// Latest terminal outcome without consuming the job or its output.
+    pub fn completed_outcome(&self) -> Option<CompletedJob> {
+        self.completed.borrow().clone()
+    }
     /// Human-readable outcome of a finished job.
     pub fn describe(completed: &CompletedJob) -> String {
+        if completed.cancelled {
+            return "cancelled".into();
+        }
         if let Some(error) = &completed.error {
             return format!("failed: {error}");
         }
@@ -704,9 +710,10 @@ impl Job {
     }
     /// Whether a finished job should be reported as an error.
     pub fn failed(completed: &CompletedJob) -> bool {
-        completed.error.is_some()
+        completed.cancelled
+            || completed.error.is_some()
             || completed.timed_out
-            || completed.exit_code.is_some_and(|code| code != 0)
+            || completed.exit_code != Some(0)
     }
     /// Read bytes not returned by earlier polls (lossy UTF-8, possibly split across polls).
     /// Output beyond the per-command cap is discarded rather than buffered indefinitely.
@@ -715,6 +722,14 @@ impl Job {
         let output = String::from_utf8_lossy(&capture.bytes[capture.cursor..]).into_owned();
         capture.cursor = capture.bytes.len();
         Ok(output)
+    }
+    /// Snapshot all captured output without changing incremental poll state.
+    pub fn output_so_far(&self) -> Result<(String, bool), String> {
+        let capture = self.capture.lock().map_err(|_| "output lock poisoned")?;
+        Ok((
+            String::from_utf8_lossy(&capture.bytes).into_owned(),
+            capture.truncated,
+        ))
     }
     /// Whether the worker finished, including errors and timeout.
     pub fn is_finished(&self) -> bool {
@@ -728,12 +743,15 @@ impl Job {
     }
     /// Wait up to the specified duration without consuming the job or its output.
     pub async fn wait_ready(&mut self, duration: Duration) {
+        let _ = tokio::time::timeout(duration, self.wait_until_finished()).await;
+    }
+    /// Wait without consuming the job; cancelling this wait leaves the job live.
+    pub async fn wait_until_finished(&mut self) {
         if let Some(task) = self.task.as_mut() {
-            if let Ok(result) = tokio::time::timeout(duration, task).await {
-                self.result = Some(result.unwrap_or_else(|_| Err("shell worker failed".into())));
-                self.task.take();
-                self.cancel.take();
-            }
+            let result = task.await;
+            self.result = Some(result.unwrap_or_else(|_| Err("shell worker failed".into())));
+            self.task.take();
+            self.cancel.take();
         }
     }
     /// Describe the final outcome after completion has been collected.
@@ -764,15 +782,21 @@ impl Job {
         self.cancel.take();
         result
     }
-    /// Request cancellation and wait until the worker has dropped its process-group guard.
-    pub async fn kill(mut self) -> Result<(), String> {
+    /// Request cancellation while retaining the terminal status and captured output.
+    pub async fn cancel(&mut self) -> Result<(), String> {
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());
         }
-        if let Some(task) = self.task.take() {
-            task.await.map_err(|_| "shell worker failed")?.err();
+        if let Some(task) = self.task.as_mut() {
+            let result = task.await.map_err(|_| "shell worker failed")?;
+            self.result = Some(result);
+            self.task.take();
         }
         Ok(())
+    }
+    /// Request cancellation and wait until the worker has dropped its process-group guard.
+    pub async fn kill(mut self) -> Result<(), String> {
+        self.cancel().await
     }
 }
 impl Drop for Job {

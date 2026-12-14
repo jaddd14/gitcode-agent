@@ -34,7 +34,7 @@ impl Pending {
         let mut rows = vec![
             picker::heading(
                 &format!(
-                    "  Вопрос {} из {} · {}",
+                    "  Question {} of {} · {}",
                     self.index + 1,
                     self.request.prompt.questions.len(),
                     super::plain(&q.question)
@@ -67,7 +67,7 @@ impl Pending {
         rows.push(picker::choice(
             self.selected == q.options.len(),
             &format!(
-                "{}. Свой ответ: {}",
+                "{}. Custom answer: {}",
                 q.options.len() + 1,
                 super::plain(&self.custom)
             ),
@@ -79,7 +79,7 @@ impl Pending {
         if !q.multi_select {
             rows.push(picker::choice(
                 self.selected == q.options.len() + 1,
-                "Обсудить в чате",
+                "Answer in chat",
                 "",
                 width,
                 &theme,
@@ -89,9 +89,9 @@ impl Pending {
         rows.push(String::new());
         rows.push(picker::text(
             if q.multi_select {
-                "  ↑↓ выбор   пробел отметить   enter далее   esc отмена"
+                "  ↑↓ Choose   Space Select   Enter Next   Esc Cancel"
             } else {
-                "  ↑↓ выбор   enter далее   печатай свой ответ   esc отмена"
+                "  ↑↓ Choose   Enter Next   Type to answer   Esc Cancel"
             },
             width,
             theme.placeholder,

@@ -55,7 +55,7 @@ Windows (PowerShell):
 irm https://api.samp.team/gitcode/install.ps1 | iex
 ```
 
-On Windows the binary is placed in `%LOCALAPPDATA%\Programs\gitcode\bin` and added to the user `PATH`; ARM64 runs the x64 build under emulation. Restart the shell afterwards. The Linux archives are built against glibc 2.34, so they run on Ubuntu 22.04 and newer, Debian 12 and newer, and equivalent distributions.
+On Windows the binary is placed in `%LOCALAPPDATA%\Programs\gitcode\bin` and added to the user `PATH`; ARM64 runs the x64 build under emulation. Restart the shell afterwards. The Linux release binaries support glibc 2.34 and newer, so they run on Ubuntu 22.04 and newer, Debian 12 and newer, and equivalent distributions.
 
 
 For a source build, install the toolchain specified in `rust-toolchain.toml` and run:
@@ -69,6 +69,14 @@ cargo build --release --locked
 
 For faster optimized local builds after the first build, use `cargo build --profile release-fast --locked`; the binary is `target/release-fast/gitcode`. The standard release profile remains the distribution build.
 
+A normal local build can require a newer glibc than the release binaries. To build for another x86-64 Linux machine from a newer host, use Zig (tested with 0.15.2) as the linker and verify the resulting binary with GNU binutils:
+
+```sh
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$PWD/scripts/zig-link-x86_64.sh" \
+  cargo build --release --locked --target x86_64-unknown-linux-gnu
+python3 -I scripts/check-linux-abi.py target/x86_64-unknown-linux-gnu/release/gitcode
+```
+
 GitCode supports Linux, macOS, and Windows. Platform details and terminal requirements are documented in [Windows](docs/windows.md). Interactive disconnect recovery uses tmux on Unix when available; Windows uses psmux when configured.
 
 ## <img src="assets/icons/spark.svg" alt="" width="20" height="20"> Get started
@@ -80,12 +88,14 @@ export ANTHROPIC_API_KEY="your-api-key"
 gitcode --model YOUR_MODEL
 ```
 
-Run from the project directory. Describe the task in the terminal; review permission requests and the resulting diff. GitCode uses Russian by default and follows the language of the conversation. For noninteractive use:
+Run from the project directory. Describe the task in the terminal; review permission requests and the resulting diff. The terminal interface is in English. Model replies can follow the language of the conversation. For noninteractive use:
 
 ```sh
 gitcode --model YOUR_MODEL -p "Explain the architecture of this repository"
 gitcode doctor --json
 ```
+
+Shell commands stay in the foreground until they finish or time out. While an approved command is running in the terminal, press **Ctrl+G** to move that same process into the background. GitCode can check or briefly wait on its job ID without rerunning it. A background command finishing on its own does not start a new model request. Use **Shift+End** to return to the newest output.
 
 Other providers require a matching protocol, endpoint, model and credential-variable configuration. Changing the protocol alone does not change the credential variable. See [provider setup](docs/providers.md) and the [configuration example](docs/config.example.toml).
 

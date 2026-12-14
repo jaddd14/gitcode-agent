@@ -4,20 +4,26 @@ import fcntl
 import os
 from pathlib import Path
 import pty
+import signal
 import struct
 import subprocess
 import tempfile
 import termios
 import time
 
-BINARY = os.environ.get("GITCODE_TEST_BINARY", str(Path(__file__).resolve().parents[1] / "target/debug/gitcode"))
+BINARY = str(Path(os.environ.get(
+    "GITCODE_TEST_BINARY", str(Path(__file__).resolve().parents[1] / "target/debug/gitcode")
+)).resolve(strict=True))
 with tempfile.TemporaryDirectory(prefix="gitcode-existing-tmux-") as tmp:
     base = Path(tmp).resolve()
     home, project = base / "home", base / "project"
     home.mkdir(mode=0o700)
     project.mkdir()
     name = f"gitcode-existing-test-{os.getpid()}"
-    env = dict(os.environ, HOME=str(home), TERM="xterm-256color", ANTHROPIC_API_KEY="fixture-only")
+    os.environ.update(HOME=str(home), TMUX_TMPDIR=str(base))
+    os.environ.pop("TMUX", None)
+    env = dict(os.environ, TERM="xterm-256color", ANTHROPIC_API_KEY="fixture-only",
+               GITCODE_BASE_URL="http://127.0.0.1:9")
     for key in ("TMUX", "TMUX_PANE", "GITCODE_TMUX_MANAGED", "GITCODE_LAUNCH_ENV"):
         env.pop(key, None)
     sessions, master, pid = [], None, None
@@ -25,6 +31,7 @@ with tempfile.TemporaryDirectory(prefix="gitcode-existing-tmux-") as tmp:
         subprocess.run([
             "tmux", "new-session", "-d", "-s", name, "-c", str(project),
             "env", f"HOME={home}", "TERM=tmux-256color", "ANTHROPIC_API_KEY=fixture-only",
+            "GITCODE_BASE_URL=http://127.0.0.1:9",
             BINARY, "--no-intro", "--base-url", "http://127.0.0.1:9", "--model", "fixture",
         ], check=True, capture_output=True)
         subprocess.run(["tmux", "set-option", "-t", name, "status", "on"], check=True, capture_output=True)
@@ -35,8 +42,11 @@ with tempfile.TemporaryDirectory(prefix="gitcode-existing-tmux-") as tmp:
         pid, master = pty.fork()
         if pid == 0:
             os.chdir(project)
+            os.kill(os.getpid(), signal.SIGSTOP)
             os.execve(BINARY, [BINARY, "--continue"], env)
+        os.waitpid(pid, os.WUNTRACED)
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        os.kill(pid, signal.SIGCONT)
         time.sleep(2)
         result = subprocess.run([
             "tmux", "list-sessions", "-F", "#{session_name}\t#{session_attached}\t#{pane_current_path}"

@@ -23,10 +23,10 @@ fn age(timestamp: u64) -> String {
         .min(u128::from(u64::MAX)) as u64;
     let minutes = now.saturating_sub(timestamp) / 60_000;
     match minutes {
-        0 => "только что".into(),
-        1..=59 => format!("{minutes} мин назад"),
-        60..=1439 => format!("{} ч назад", minutes / 60),
-        _ => format!("{} дн назад", minutes / 1440),
+        0 => "just now".into(),
+        1..=59 => format!("{minutes}m ago"),
+        60..=1439 => format!("{}h ago", minutes / 60),
+        _ => format!("{}d ago", minutes / 1440),
     }
 }
 
@@ -76,9 +76,9 @@ fn rows(
         picker::heading(&format!("  {heading} · {position}"), width, &theme, mode),
         picker::text(
             &format!(
-                "  Поиск: {}",
+                "  Search: {}",
                 if query.is_empty() {
-                    "начните печатать название, ветку или ID"
+                    "type a title, branch, or ID"
                 } else {
                     query
                 }
@@ -91,18 +91,13 @@ fn rows(
     ];
     let capacity = height.saturating_sub(6).max(1);
     if results.is_empty() {
-        out.push(picker::text(
-            "  Ничего не найдено",
-            width,
-            theme.placeholder,
-            mode,
-        ));
+        out.push(picker::text("  No matches", width, theme.placeholder, mode));
     } else {
         for (position, index) in results.iter().enumerate().skip(start).take(capacity) {
             let item = &sessions[*index];
             let title = safe(&item.metadata.title);
             let info = format!(
-                "{} · {} сообщ.",
+                "{} · {} msgs",
                 age(item.metadata.updated_at_ms),
                 item.message_count
             );
@@ -138,13 +133,13 @@ fn rows(
     if let Some(item) = results.get(selected).and_then(|index| sessions.get(*index)) {
         let branch = safe(item.metadata.branch.as_deref().unwrap_or("—"));
         let details = format!(
-            "  {} · {} сообщ. · ветка {} · ID {}{}",
+            "  {} · {} msgs · branch {} · ID {}{}",
             age(item.metadata.created_at_ms),
             item.message_count,
             branch,
             item.id,
             if item.interrupted_bytes > 0 {
-                " · есть незавершённый хвост"
+                " · incomplete tail"
             } else {
                 ""
             }
@@ -154,7 +149,7 @@ fn rows(
         out.push(String::new());
     }
     out.push(picker::text(
-        "  ↑↓ выбор   enter открыть   esc отмена",
+        "  ↑↓ Choose   Enter Open   Esc Cancel",
         width,
         theme.placeholder,
         mode,
@@ -193,7 +188,7 @@ pub async fn select(
     events: &mut EventStream,
     sessions: &[SessionSummary],
 ) -> io::Result<Option<String>> {
-    select_with_heading(renderer, events, sessions, "Восстановить чат").await
+    select_with_heading(renderer, events, sessions, "Resume chat").await
 }
 
 /// Pick a session with a custom heading.
@@ -300,14 +295,14 @@ mod tests {
                 100,
                 18,
                 ColorMode::None,
-                "Восстановить чат",
+                "Resume chat",
             );
-            assert!(lines[0].contains("Восстановить чат"));
-            assert!(lines[1].contains("Поиск:"));
+            assert!(lines[0].contains("Resume chat"));
+            assert!(lines[1].contains("Search:"));
             assert!(lines[2].is_empty());
             assert!(!lines[3].is_empty());
             assert!(lines[4].is_empty());
-            assert!(lines.last().unwrap().contains("enter открыть"));
+            assert!(lines.last().unwrap().contains("Enter Open"));
         }
     }
 
@@ -342,7 +337,7 @@ mod tests {
                 width,
                 18,
                 ColorMode::None,
-                "Восстановить чат",
+                "Resume chat",
             );
             let visible = lines.join("\n");
             assert!(visible.contains("Чат 12"));
@@ -373,7 +368,7 @@ mod tests {
                 80,
                 limit,
                 ColorMode::None,
-                "Восстановить чат",
+                "Resume chat",
             );
             assert!(compact.len() <= limit);
             assert!(compact.iter().any(|line| line.contains("› Чат 12")));

@@ -90,6 +90,21 @@ fn register(state: &Arc<State>) {
     });
 }
 
+type SignalSender = tokio::sync::oneshot::Sender<i32>;
+
+/// Delivers a signal to the app without restoring the terminal underneath a
+/// still-running renderer. Direct/non-app guards retain the original behavior.
+pub(super) struct Termination(tokio::sync::oneshot::Receiver<i32>);
+
+impl Termination {
+    pub(super) async fn wait(&mut self) -> i32 {
+        match (&mut self.0).await {
+            Ok(signal) => signal,
+            Err(_) => std::future::pending().await,
+        }
+    }
+}
+
 /// Exclusive terminal lifetime. Keep this guard alive throughout the UI session.
 pub struct TerminalGuard {
     state: Arc<State>,
@@ -106,20 +121,33 @@ impl TerminalGuard {
 
     /// Enter with the same detected extension policy used by the renderer.
     pub fn enter_with_capabilities(capabilities: Capabilities) -> io::Result<Self> {
+        Self::enter_with_policy(capabilities, None)
+    }
+
+    pub(super) fn enter_for_app(capabilities: Capabilities) -> io::Result<(Self, Termination)> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let guard = Self::enter_with_policy(capabilities, Some(sender))?;
+        Ok((guard, Termination(receiver)))
+    }
+
+    fn enter_with_policy(
+        capabilities: Capabilities,
+        graceful: Option<SignalSender>,
+    ) -> io::Result<Self> {
         if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "interactive terminal required",
             ));
         }
-        Self::with_backend_and_capabilities(Arc::new(SystemTerminal), true, capabilities)
+        Self::with_keyboard(Arc::new(SystemTerminal), true, capabilities, graceful)
     }
 
     /// Legacy full-state injected fixture; signal handling is opt-in for isolation.
     /// Assumes an existing keyboard push, preserving deterministic restore-byte tests.
     /// Runtime callers should use `enter_with_capabilities` instead.
     pub fn with_backend(backend: Arc<dyn TerminalBackend>, signals: bool) -> io::Result<Self> {
-        Self::with_backend_policy(backend, signals, true, true)
+        Self::with_backend_policy(backend, signals, true, true, None)
     }
 
     /// Injectable policy-aware entry; pop only after a successful keyboard push.
@@ -128,8 +156,22 @@ impl TerminalGuard {
         signals: bool,
         capabilities: Capabilities,
     ) -> io::Result<Self> {
-        let guard =
-            Self::with_backend_policy(backend, signals, capabilities.synchronized_output, false)?;
+        Self::with_keyboard(backend, signals, capabilities, None)
+    }
+
+    fn with_keyboard(
+        backend: Arc<dyn TerminalBackend>,
+        signals: bool,
+        capabilities: Capabilities,
+        graceful: Option<SignalSender>,
+    ) -> io::Result<Self> {
+        let guard = Self::with_backend_policy(
+            backend,
+            signals,
+            capabilities.synchronized_output,
+            false,
+            graceful,
+        )?;
         struct BackendWriter<'a>(&'a dyn TerminalBackend);
         impl Write for BackendWriter<'_> {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -153,7 +195,10 @@ impl TerminalGuard {
         signals: bool,
         synchronized_output: bool,
         keyboard_pushed: bool,
+        graceful: Option<SignalSender>,
     ) -> io::Result<Self> {
+        #[cfg(not(unix))]
+        drop(graceful);
         backend.raw()?;
         let state = Arc::new(State {
             backend,
@@ -179,10 +224,18 @@ impl TerminalGuard {
             let worker = std::thread::Builder::new()
                 .name("terminal-signals".into())
                 .spawn(move || {
-                    if let Some(signal) = iterator.forever().next() {
-                        state.restore();
-                        let _ = signal_hook::low_level::emulate_default_handler(signal);
-                    }
+                    let mut signals = iterator.forever();
+                    let Some(signal) = signals.next() else { return };
+                    let delivered = graceful.is_some_and(|sender| sender.send(signal).is_ok());
+                    let signal = if delivered {
+                        // Keep a second signal as an escape hatch if I/O stalls.
+                        let Some(signal) = signals.next() else { return };
+                        signal
+                    } else {
+                        signal
+                    };
+                    state.restore();
+                    let _ = signal_hook::low_level::emulate_default_handler(signal);
                 })?;
             guard.signals = Some((handle, worker));
         }

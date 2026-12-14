@@ -129,7 +129,7 @@ fn hash_mismatch_keeps_current_executable() {
     let before = std::fs::read(&exe).unwrap();
     assert!(
         rejection(b"not an archive".to_vec(), Some(&"0".repeat(64)), "999.1.0")
-            .contains("SHA256 не совпадает")
+            .contains("SHA256 mismatch")
     );
     assert_eq!(before, std::fs::read(exe).unwrap());
 }
@@ -145,7 +145,7 @@ fn unsafe_manifest_versions_are_rejected() {
         "v",
         "1;evil",
     ] {
-        assert!(rejection(vec![], None, version).contains("версия"));
+        assert!(rejection(vec![], None, version).contains("version"));
     }
 }
 
@@ -158,7 +158,7 @@ fn pinned_version_and_remote_url_validation() {
         assert!(runtime
             .block_on(update::run())
             .unwrap_err()
-            .contains("версия"));
+            .contains("version"));
     }
     for url in [
         "file:///etc/passwd",
@@ -221,7 +221,7 @@ fn archive_paths_and_links_cannot_escape() {
     ] {
         let error = rejection(archive_with_path(path, false, false), None, "999.1.0");
         assert!(
-            error.contains("путь") || error.contains("нет gitcode"),
+            error.contains("path") || error.contains("does not contain gitcode"),
             "{error}"
         );
     }
@@ -230,11 +230,14 @@ fn archive_paths_and_links_cannot_escape() {
     } else {
         "gitcode"
     };
-    assert!(rejection(archive_with_path(name, true, false), None, "999.1.0").contains("обычный"));
+    assert!(
+        rejection(archive_with_path(name, true, false), None, "999.1.0")
+            .contains("regular executable file")
+    );
     if !cfg!(windows) {
         assert!(
             rejection(archive_with_path(name, false, true), None, "999.1.0")
-                .contains("Неоднозначный")
+                .contains("exactly one regular executable file")
         );
     }
     assert_eq!(std::fs::read(sentinel).unwrap(), b"untouched");

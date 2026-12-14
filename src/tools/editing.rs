@@ -55,7 +55,7 @@ pub fn execute(
     name: &str,
     input: &Value,
 ) -> Result<Vec<Change>, String> {
-    let mut changes = Vec::new();
+    let mut plan = EditPlan::default();
     match name {
         "apply_patch" => {
             let patch = input["patch"]
@@ -63,7 +63,7 @@ pub fn execute(
                 .or_else(|| input["input"].as_str())
                 .ok_or("missing string argument: patch")?;
             for operation in parse_patch(patch)? {
-                plan_patch(permissions, read_state, operation, &mut changes)?;
+                plan_patch(permissions, read_state, operation, &mut plan)?;
             }
         }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
@@ -107,7 +107,7 @@ pub fn execute(
                 }
                 _ => notebook(before.as_deref().ok_or("notebook does not exist")?, input)?,
             };
-            changes.push(Change {
+            plan.changes.push(Change {
                 path,
                 before,
                 after: Some(after),
@@ -115,8 +115,15 @@ pub fn execute(
         }
         _ => return Err("unknown editing tool".into()),
     }
-    commit(&changes, read_state)?;
-    Ok(changes)
+    commit(&plan, read_state)?;
+    Ok(plan.changes)
+}
+
+#[derive(Default)]
+struct EditPlan {
+    changes: Vec<Change>,
+    // A move stages a new file, but must carry over the source file's mode.
+    move_sources: BTreeMap<PathBuf, PathBuf>,
 }
 
 fn string<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -455,7 +462,8 @@ fn verify(change: &Change) -> Result<(), String> {
     Ok(())
 }
 
-fn commit(changes: &[Change], state: &mut ReadState) -> Result<(), String> {
+fn commit(plan: &EditPlan, state: &mut ReadState) -> Result<(), String> {
+    let changes = &plan.changes;
     let mut seen = BTreeSet::new();
     for change in changes {
         if !seen.insert(&change.path) {
@@ -466,15 +474,15 @@ fn commit(changes: &[Change], state: &mut ReadState) -> Result<(), String> {
     let mut staged = Vec::new();
     let mut backups = Vec::new();
     for change in changes {
-        let mode = if change.before.is_some() {
-            Some(
-                fs::metadata(&change.path)
-                    .map_err(|e| e.to_string())?
-                    .permissions(),
-            )
-        } else {
-            None
-        };
+        let mode_source = change
+            .before
+            .as_ref()
+            .map(|_| &change.path)
+            .or_else(|| plan.move_sources.get(&change.path));
+        let mode = mode_source
+            .map(|path| fs::metadata(path).map(|metadata| metadata.permissions()))
+            .transpose()
+            .map_err(|e| e.to_string())?;
         backups.push(
             change
                 .before
@@ -642,8 +650,9 @@ fn plan_patch(
     engine: &Engine,
     state: &ReadState,
     operation: Patch,
-    changes: &mut Vec<Change>,
+    plan: &mut EditPlan,
 ) -> Result<(), String> {
+    let changes = &mut plan.changes;
     match operation {
         Patch::Add(raw, content) => {
             let path = resolve(engine, "apply_patch", &raw)?;
@@ -686,6 +695,7 @@ fn plan_patch(
                 if observed(&target, state)?.is_some() {
                     return Err("Move to target already exists".into());
                 }
+                plan.move_sources.insert(target.clone(), path.clone());
                 changes.push(Change {
                     path,
                     before: Some(before),
@@ -773,8 +783,11 @@ fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String, String> {
             .filter(|(kind, _)| *kind != '+')
             .map(|(_, line)| line.clone())
             .collect();
-        let position = locate(&lines, &old, cursor, hunk.eof || old.is_empty())
-            .map_err(|e| format!("hunk {}: {e}", index + 1))?;
+        // A bare insertion appends, but an explicit anchor positions it after
+        // the matching line unless the patch also requests the end of the file.
+        let at_eof = hunk.eof || (old.is_empty() && hunk.anchor.is_none());
+        let position =
+            locate(&lines, &old, cursor, at_eof).map_err(|e| format!("hunk {}: {e}", index + 1))?;
         let mut replacement = Vec::new();
         let mut offset = 0;
         for (kind, value) in &hunk.lines {

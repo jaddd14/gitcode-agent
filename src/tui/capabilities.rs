@@ -139,7 +139,7 @@ try {
     [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
     [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null
     $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-    $xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text>gitcode</text><text>&#x425;&#x43E;&#x434;&#x20;&#x437;&#x430;&#x432;&#x435;&#x440;&#x448;&#x451;&#x43D;</text></binding></visual><audio silent="true"/></toast>')
+    $xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text>gitcode</text><text>Turn completed</text></binding></visual><audio silent="true"/></toast>')
     $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId)
     if ([int]$notifier.Setting -ne 0) { throw 'Notifications unavailable or disabled' }
     $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
@@ -211,15 +211,12 @@ mod notification_tests {
         assert!(WINDOWS_TOAST_SCRIPT.contains("$_.AppID -ceq $appId"));
         assert!(WINDOWS_TOAST_SCRIPT.contains("if ($null -eq $app) { throw"));
         assert!(WINDOWS_TOAST_SCRIPT.contains("$notifier.Setting -ne 0"));
-        assert!(WINDOWS_TOAST_SCRIPT.contains("<text>gitcode</text><text>&#x425;&#x43E;&#x434;&#x20;&#x437;&#x430;&#x432;&#x435;&#x440;&#x448;&#x451;&#x43D;</text>"));
-        // ASCII numeric XML entities avoid PowerShell command-line encoding
-        // ambiguities while matching the existing fixed Russian UI message.
-        let encoded_body: String =
-            crate::i18n::text(crate::i18n::Language::Ru, crate::i18n::Key::TurnCompleted)
-                .chars()
-                .map(|character| format!("&#x{:X};", u32::from(character)))
-                .collect();
-        assert!(WINDOWS_TOAST_SCRIPT.contains(&format!("<text>{encoded_body}</text>")));
+        assert!(WINDOWS_TOAST_SCRIPT.contains("<text>gitcode</text><text>Turn completed</text>"));
+        let body = crate::i18n::text(
+            crate::i18n::Language::default(),
+            crate::i18n::Key::TurnCompleted,
+        );
+        assert!(WINDOWS_TOAST_SCRIPT.contains(&format!("<text>{body}</text>")));
         assert!(WINDOWS_TOAST_SCRIPT.contains("$notifier.Show($toast)"));
         assert!(WINDOWS_TOAST_SCRIPT.contains("catch { exit 1 }"));
         for forbidden in [

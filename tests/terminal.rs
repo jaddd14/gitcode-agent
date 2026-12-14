@@ -5,9 +5,8 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use gitcode::theme::{ColorMode, Theme};
 use gitcode::tui::{
-    header::{Header, HEADER_GAP, SAKURA},
+    header::{Header, HEADER_GAP, INFO_PANEL_ROWS},
     input::{Action, Editor},
-    intro,
     render::{Frame, Renderer},
     statusbar::Status,
     term::{TerminalBackend, TerminalGuard, RESTORE, START},
@@ -192,44 +191,28 @@ fn editor_history_navigation_and_width_snapshot() {
     assert_eq!((e.view(3).cursor_row, e.view(3).cursor_col), (1, 1));
 }
 #[test]
-fn header_plain_snapshot_news_spacing_and_pixel_geometry() {
-    assert!(SAKURA.iter().all(|row| row.len() == 16));
+fn startup_header_is_borderless_and_keeps_intro_sprite_geometry() {
     let h = Header {
-        version: "0.1.0",
-        model: "test",
+        version: env!("CARGO_PKG_VERSION"),
+        model: "test-model",
         provider: "local",
-        cwd: "/work",
+        cwd: "/projects/demo",
         branch: "main",
     };
-    let lines = h.lines(140, &Theme::default(), ColorMode::None);
-    assert!(lines.iter().all(|line| !line.contains("gitcode")));
-    assert!(lines
-        .iter()
-        .all(|line| !line.contains("/help · все команды")));
-    assert!(!lines[0].contains('╭'));
-    assert!(lines
-        .iter()
-        .all(|line| !line.contains('╰') && !line.contains('╯')));
-    assert!(lines.iter().any(|line| line.contains("КОМАНДЫ")));
-    for (version, _) in gitcode::tui::header::NEWS {
-        assert!(lines.iter().any(|line| line.contains(version)));
+    let lines = h.lines(80, &Theme::default(), ColorMode::None);
+    assert_eq!(lines.len(), INFO_PANEL_ROWS + HEADER_GAP);
+    let text = lines.join("\n");
+    let title = format!("GitCode {}", env!("CARGO_PKG_VERSION"));
+    for expected in [&title, "test-model", "local", "demo", "main", "/help"] {
+        assert!(text.contains(expected), "{text}");
     }
-    let bullet = if gitcode::tui::widgets::Glyphs::detect().ascii {
-        "*"
-    } else {
-        "●"
-    };
-    assert_eq!(lines.iter().filter(|line| line.contains(bullet)).count(), 2);
-    assert!(lines.iter().any(|line| line.contains("ПОСЛЕДНИЕ ВЕРСИИ")));
-    assert!(lines.iter().any(|line| line.contains("0.2.2")));
-    assert!(lines.iter().all(|line| !line.contains('│')));
     assert!(lines
         .iter()
-        .take(lines.len() - HEADER_GAP)
-        .all(|s| unicode_width::UnicodeWidthStr::width(s.as_str()) == 140));
-    assert!(lines[lines.len() - HEADER_GAP..]
+        .all(|line| !line.contains(['╭', '╮', '╰', '╯', '│'])));
+    assert!(lines[..INFO_PANEL_ROWS]
         .iter()
-        .all(String::is_empty));
+        .all(|s| unicode_width::UnicodeWidthStr::width(s.as_str()) == 80));
+    assert!(lines[INFO_PANEL_ROWS..].iter().all(String::is_empty));
     assert!(h
         .lines(12, &Theme::default(), ColorMode::None)
         .iter()
@@ -352,7 +335,7 @@ fn queue_count_is_never_rendered_under_the_prompt() {
         ..Status::default()
     };
     let frame = Frame::input(&Editor::default(), &status, 80, 24);
-    assert!(!frame.lines.iter().any(|row| row.contains("В очереди")));
+    assert!(!frame.lines.iter().any(|row| row.contains("Queued")));
 }
 
 #[test]
@@ -403,14 +386,34 @@ fn activity_has_a_blank_line_before_the_composer() {
     let activity = frame
         .lines
         .iter()
-        .position(|line| line.contains("Думаю"))
+        .position(|line| line.contains("Thinking"))
         .unwrap();
     assert!(frame.lines[activity + 1].is_empty());
     assert!(frame.lines[activity + 2].starts_with('╭'));
     assert!(!frame
         .lines
         .iter()
-        .any(|line| line.contains("отменить") || line.contains("[esc]")));
+        .any(|line| line.contains("cancel") || line.contains("[esc]")));
+}
+
+#[test]
+fn reconnect_overrides_tool_activity_without_moving_the_composer() {
+    let editor = Editor::default();
+    let mut status = Status {
+        busy: true,
+        activity: gitcode::tui::statusbar::TurnActivity::Tools,
+        tool_activity: Some("Reading settings.toml…".into()),
+        ..Status::default()
+    };
+    let running = Frame::input(&editor, &status, 79, 24);
+    assert!(running.lines[0].contains("Working"));
+    assert!(!running.lines[0].contains("settings.toml"));
+    status.retry_notice = Some("Reconnecting… · attempt 2/3".into());
+    let retrying = Frame::input(&editor, &status, 79, 24);
+    assert!(retrying.lines[0].contains("Reconnecting"));
+    assert!(!retrying.lines[0].contains("settings.toml"));
+    assert_eq!(retrying.lines.len(), running.lines.len());
+    assert_eq!(retrying.cursor, running.cursor);
 }
 
 #[test]
@@ -538,20 +541,6 @@ fn notification_card_has_yellow_borders_and_inner_padding() {
     let yellow = gitcode::theme::foreground(Theme::default().warn, ColorMode::TrueColor);
     assert!(output.contains(&format!("{yellow}╭")));
     assert!(output.contains(&format!("{yellow}│\x1b[0m Активная модель")));
-}
-
-#[test]
-fn animation_is_deterministic_and_has_a_bounded_deadline() {
-    assert_eq!(intro::DURATION.as_millis(), 700);
-    let f = intro::frame(intro::DURATION, 80, 24, ColorMode::None);
-    assert_eq!(
-        f,
-        gitcode::tui::header::mascot(&Theme::default(), ColorMode::None)
-    );
-    assert_eq!(
-        intro::frame(std::time::Duration::ZERO, 40, 6, ColorMode::None),
-        intro::frame(std::time::Duration::ZERO, 40, 6, ColorMode::None)
-    );
 }
 
 #[cfg(unix)]

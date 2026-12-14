@@ -26,34 +26,39 @@ fn rows(
 ) -> Vec<String> {
     let theme = Theme::default();
     let mut lines = vec![
-        picker::heading("  Импорт сессии · Claude Code / Codex", width, &theme, mode),
+        picker::heading(
+            "  Import session · Claude Code / Codex",
+            width,
+            &theme,
+            mode,
+        ),
         String::new(),
     ];
     if entering {
         lines.push(picker::text(
-            &format!("  Путь: {path}▏"),
+            &format!("  Path: {path}▏"),
             width,
             theme.text,
             mode,
         ));
         lines.push(String::new());
         lines.push(picker::text(
-            "  Укажите путь к файлу .jsonl",
+            "  Enter the path to a .jsonl file",
             width,
             theme.placeholder,
             mode,
         ));
         lines.push(picker::text(
-            "  enter импортировать   esc назад",
+            "  Enter Import   Esc Back",
             width,
             theme.placeholder,
             mode,
         ));
     } else {
         let choices = [
-            ("1. Claude Code", "  Импортировать все сессии"),
-            ("2. Codex", "  Импортировать все сессии"),
-            ("3. Указать путь", "  Импортировать один файл"),
+            ("1. Claude Code", "  Import all sessions"),
+            ("2. Codex", "  Import all sessions"),
+            ("3. Enter path", "  Import one file"),
         ];
         let capacity = height.saturating_sub(4).clamp(1, choices.len());
         let start = (selected + 1).saturating_sub(capacity);
@@ -69,7 +74,7 @@ fn rows(
         }
         lines.push(String::new());
         lines.push(picker::text(
-            "  ↑↓ выбрать   enter продолжить   esc назад",
+            "  ↑↓ Choose   Enter Next   Esc Back",
             width,
             theme.placeholder,
             mode,
@@ -183,13 +188,13 @@ mod tests {
             let lines = rows(0, entering, "chat.jsonl", 100, 18, ColorMode::None);
             assert!(lines[1].is_empty());
             if entering {
-                assert!(lines[2].contains("Путь:"));
+                assert!(lines[2].contains("Path:"));
                 assert!(lines[3].is_empty());
             } else {
                 assert!(lines[2].contains("› 1. Claude Code"));
                 assert!(lines[5].is_empty());
             }
-            assert!(lines.last().unwrap().contains("enter"));
+            assert!(lines.last().unwrap().contains("Enter"));
         }
     }
 
@@ -204,7 +209,7 @@ mod tests {
                     assert!(lines
                         .iter()
                         .any(|line| line.contains(&format!("› {}.", selected + 1))));
-                    assert!(lines.last().unwrap().contains("enter"));
+                    assert!(lines.last().unwrap().contains("Enter"));
                     if height >= 5 {
                         assert!(lines[1].is_empty());
                         assert!(lines[lines.len() - 2].is_empty());

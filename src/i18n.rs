@@ -1,12 +1,12 @@
 //! Small compile-time UI string table.
 
-/// Supported interface locale.
+/// Interface locale. Legacy Russian selections still resolve to English.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Language {
-    /// Russian, the default interface language.
-    #[default]
+    /// Legacy configuration value retained for compatibility.
     Ru,
-    /// English.
+    /// English, the interface language.
+    #[default]
     En,
 }
 
@@ -38,53 +38,33 @@ pub enum Key {
 }
 
 /// Resolve an interface label without allocating.
-pub fn text(language: Language, key: Key) -> &'static str {
-    match (language, key) {
-        (Language::Ru, Key::Ready) => "Готов",
-        (Language::Ru, Key::Cancelled) => "Отменено",
-        (Language::Ru, Key::Approve) => "Разрешить",
-        (Language::Ru, Key::Deny) => "Отклонить",
-        (Language::Ru, Key::Context) => "Контекст",
-        (Language::En, Key::Ready) => "Ready",
-        (Language::En, Key::Cancelled) => "Cancelled",
-        (Language::En, Key::Approve) => "Approve",
-        (Language::En, Key::Deny) => "Deny",
-        (Language::En, Key::Context) => "Context",
-        (Language::Ru, Key::ImageAttached) => {
-            "[PNG прикреплён · Enter — отправить · Esc/Ctrl+C — убрать]"
+pub fn text(_language: Language, key: Key) -> &'static str {
+    match key {
+        Key::Ready => "Ready",
+        Key::Cancelled => "Cancelled",
+        Key::Approve => "Approve",
+        Key::Deny => "Deny",
+        Key::Context => "Context",
+        Key::ImageAttached => "[PNG attached · Enter sends · Esc/Ctrl+C clears]",
+        Key::ImageStaged => "PNG attached to this draft; Enter sends, Esc/Ctrl+C clears",
+        Key::ClipboardNoImage => "No image on the clipboard. The draft is unchanged.",
+        Key::ImageNotAttached => "Image not attached",
+        Key::CommandImageRejected => {
+            "Command not run; image discarded. Paste it again with a regular prompt."
         }
-        (Language::En, Key::ImageAttached) => "[PNG attached · Enter sends · Esc/Ctrl+C clears]",
-        (Language::Ru, Key::ImageStaged) => {
-            "PNG прикреплён к черновику; Enter — отправить, Esc/Ctrl+C — убрать"
-        }
-        (Language::En, Key::ImageStaged) => {
-            "PNG attached to this draft; Enter sends, Esc/Ctrl+C clears"
-        }
-        (Language::Ru, Key::ClipboardNoImage) => {
-            "В буфере обмена нет изображения; черновик не изменён"
-        }
-        (Language::En, Key::ClipboardNoImage) => {
-            "Clipboard contains no image; existing draft unchanged"
-        }
-        (Language::Ru, Key::ImageNotAttached) => "Изображение не прикреплено",
-        (Language::En, Key::ImageNotAttached) => "Image not attached",
-        (Language::Ru, Key::CommandImageRejected) => {
-            "Команда не выполнена; изображение убрано. Вставьте его снова с обычным запросом"
-        }
-        (Language::En, Key::CommandImageRejected) => {
-            "Command not run; image discarded. Paste it again with a normal prompt"
-        }
-        (Language::Ru, Key::TurnCompleted) => "Ход завершён",
-        (Language::En, Key::TurnCompleted) => "Turn completed",
+        Key::TurnCompleted => "Turn completed",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn russian_is_default() {
-        assert_eq!(text(Language::default(), Key::Ready), "Готов");
+    fn english_is_the_default_and_legacy_locales_use_english() {
+        assert_eq!(Language::default(), Language::En);
         assert_eq!(text(Language::En, Key::Ready), "Ready");
+        assert_eq!(text(Language::Ru, Key::Ready), "Ready");
+        assert_eq!(text(Language::Ru, Key::TurnCompleted), "Turn completed");
     }
 }

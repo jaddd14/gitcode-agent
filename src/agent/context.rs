@@ -174,20 +174,17 @@ impl Compaction {
     /// tool output is trimmed. Full history stays available in the session and in
     /// `Outcome.messages`; only the request shrinks, so input tokens grow slower.
     pub fn projection(&self, messages: &[Message]) -> Result<Vec<Message>, String> {
-        let mut projected = self.cached.as_ref().map_or_else(
-            || messages.to_vec(),
-            |cache| {
-                if cache.boundary <= messages.len()
-                    && Self::digest(&messages[..cache.boundary]).ok() == Some(cache.digest)
-                {
-                    Self::project(messages, cache)
-                } else {
-                    messages.to_vec()
-                }
-            },
-        );
-        // Keep the latest exchanges intact; older results are what inflate every request.
-        trim_tool_results(&mut projected, RETAINED_TOOL_RESULTS, TOOL_RESULT_BUDGET);
+        let summary = self.cached.as_ref().filter(|cache| {
+            cache.boundary <= messages.len()
+                && Self::digest(&messages[..cache.boundary]).ok() == Some(cache.digest)
+        });
+        let mut projected =
+            summary.map_or_else(|| messages.to_vec(), |cache| Self::project(messages, cache));
+        // Explicitly disabling automatic compaction keeps the original context
+        // intact until there is a manually requested checkpoint.
+        if self.automatic || summary.is_some() {
+            trim_tool_results(&mut projected, RETAINED_TOOL_RESULTS, TOOL_RESULT_BUDGET);
+        }
         Ok(projected)
     }
 
@@ -213,7 +210,7 @@ impl Compaction {
     ) -> Result<(Vec<Message>, Vec<(Usage, u64)>), String> {
         self.manual_usage.clear();
         if instructions.is_some_and(|text| text.len() > 8192) {
-            return Err("инструкция для сжатия слишком длинная".into());
+            return Err("Compaction instructions are too long".into());
         }
         let result = self
             .prepare_inner(client, request, progress, true, instructions)
@@ -315,12 +312,14 @@ impl Compaction {
         };
         let before = estimate(&projected)?;
         let mut compacted = Self::project(messages, &candidate);
+        trim_tool_results(&mut compacted, RETAINED_TOOL_RESULTS, TOOL_RESULT_BUDGET);
         if estimate(&compacted)? >= before && !candidate.user_requests.is_empty() {
             candidate.user_requests.clear();
             compacted = Self::project(messages, &candidate);
+            trim_tool_results(&mut compacted, RETAINED_TOOL_RESULTS, TOOL_RESULT_BUDGET);
         }
         if estimate(&compacted)? >= before {
-            return Err("резюме не уменьшило контекст; полная история сохранена".into());
+            return Err("The summary did not reduce context. Full history was preserved.".into());
         }
         self.cached = Some(candidate);
         Ok((compacted, request_usage))
@@ -342,15 +341,30 @@ fn recent_boundary(
         boundary -= 1;
         retained = retained.saturating_add(estimate(&messages[boundary..boundary + 1])?);
     }
-    // A tool result cannot be the first record in a projection: it must remain
-    // adjacent to the assistant record containing its corresponding tool call.
-    while boundary > old_boundary + 1
-        && messages[boundary]
-            .content
-            .iter()
-            .any(|block| matches!(block, Content::ToolResult { .. }))
-    {
-        boundary -= 1;
+    // Imported journals can represent parallel calls and their results as
+    // separate records. Move the cut before every pair it would straddle, not
+    // just before a result in the very first retained record.
+    let mut pending = std::collections::HashMap::new();
+    let mut spans = Vec::new();
+    for (index, message) in messages.iter().enumerate().skip(old_boundary) {
+        for block in &message.content {
+            match block {
+                Content::ToolUse { id, .. } => {
+                    pending.insert(id.as_str(), index);
+                }
+                Content::ToolResult { tool_use_id, .. } => {
+                    if let Some(start) = pending.remove(tool_use_id.as_str()) {
+                        spans.push((start, index));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (start, end) in spans.into_iter().rev() {
+        if start < boundary && end >= boundary {
+            boundary = start;
+        }
     }
     if boundary <= old_boundary || boundary >= messages.len() {
         return Ok(None);
@@ -391,6 +405,7 @@ fn retained_user_requests(messages: &[Message], window: u64) -> Vec<String> {
             .collect::<Vec<_>>()
             .join("\n");
         if text.trim().is_empty()
+            || text == super::CONTINUE_PROMPT
             || text.starts_with("[Background subagent ")
             || text.starts_with("[Background task ")
         {
@@ -408,7 +423,7 @@ fn retained_user_requests(messages: &[Message], window: u64) -> Vec<String> {
 
 /// Share of the first rejected request each later attempt aims at.
 const SHRINK_STEPS: [f64; 4] = [0.85, 0.7, 0.5, 0.35];
-/// Characters kept from each end of a shortened tool input, tool output, or user text.
+/// Total characters kept from both ends of a shortened transcript item.
 const TRANSCRIPT_CLIP: usize = 2_000;
 /// Shortening levels, applied to every exchange before any reaches the next level.
 const TRANSCRIPT_LEVELS: usize = 5;
@@ -556,7 +571,7 @@ fn flatten_transcript(records: &[Message], level: usize, budget: usize) -> Strin
     text
 }
 
-/// `value` cut to `TRANSCRIPT_CLIP` characters from each end, never splitting UTF-8.
+/// Keep up to `TRANSCRIPT_CLIP` characters across both ends, never splitting UTF-8.
 fn clip(value: &str) -> String {
     if value.len() <= TRANSCRIPT_CLIP {
         return value.to_owned();
@@ -566,7 +581,7 @@ fn clip(value: &str) -> String {
         return value.to_owned();
     }
     let half = TRANSCRIPT_CLIP / 2;
-    let omitted = chars.len() - TRANSCRIPT_CLIP * 2;
+    let omitted = chars.len() - 2 * half;
     let head: String = chars[..half].iter().collect();
     let tail: String = chars[chars.len() - half..].iter().collect();
     format!("{head}\n[… {omitted} characters omitted …]\n{tail}")
@@ -647,7 +662,7 @@ async fn summarize_history(
         // Nothing recoverable is left to summarize: never send an empty request.
         if transcript.trim().is_empty() && level >= TRANSCRIPT_LEVELS - 1 {
             return Err(
-                "не удалось сжать контекст: история не помещается в один запрос; полная история сохранена"
+                "Could not compact context: the history does not fit in one request. Full history was preserved."
                     .into(),
             );
         }
@@ -674,7 +689,7 @@ async fn summarize_history(
                 Some(_) => {
                     let Some(step) = SHRINK_STEPS.get(rejections) else {
                         return Err(format!(
-                            "не удалось сжать контекст: {error}; полная история сохранена"
+                            "Could not compact context: {error}; full history was preserved"
                         ));
                     };
                     as_text = true;
@@ -685,7 +700,7 @@ async fn summarize_history(
                     level = level.saturating_add(1).min(TRANSCRIPT_LEVELS - 1);
                     continue;
                 }
-                None => return Err(format!("не удалось сжать контекст: {error}")),
+                None => return Err(format!("Could not compact context: {error}")),
             },
         };
         let (reply, reason, used) = collect_summary(events);
@@ -711,7 +726,10 @@ async fn summarize_history(
         }
         retried_output = true;
         if matches!(reason.as_str(), "refusal" | "content_filter") {
-            return Err("сжатие отклонено моделью или фильтром; полная история сохранена".into());
+            return Err(
+                "The model or content filter rejected compaction. Full history was preserved."
+                    .into(),
+            );
         }
         if truncated || reply.trim().is_empty() {
             as_text = true;
@@ -724,20 +742,24 @@ async fn summarize_history(
         let started = std::time::Instant::now();
         let nudged = match summary_client.run(&summary_request, None).await {
             Ok(events) => collect_summary(events),
-            Err(error) => return Err(format!("не удалось сжать контекст: {error}")),
+            Err(error) => return Err(format!("Could not compact context: {error}")),
         };
         let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         request_usage.push((nudged.2, elapsed));
         if matches!(nudged.1.as_str(), "refusal" | "content_filter") {
-            return Err("сжатие отклонено моделью или фильтром; полная история сохранена".into());
+            return Err(
+                "The model or content filter rejected compaction. Full history was preserved."
+                    .into(),
+            );
         }
-        if !fulfills_template(&nudged.0) {
+        let still_truncated = matches!(
+            nudged.1.as_str(),
+            "max_tokens" | "length" | "model_context_window_exceeded"
+        );
+        if still_truncated || !fulfills_template(&nudged.0) {
             return Err(failed_summary(
                 &nudged.1,
-                matches!(
-                    nudged.1.as_str(),
-                    "max_tokens" | "length" | "model_context_window_exceeded"
-                ),
+                still_truncated,
                 !nudged.0.trim().is_empty(),
             ));
         }
@@ -747,15 +769,15 @@ async fn summarize_history(
 
 fn failed_summary(reason: &str, truncated: bool, off_template: bool) -> String {
     let detail = if matches!(reason, "refusal" | "content_filter") {
-        "сжатие отклонено моделью или фильтром"
+        "the model or content filter rejected compaction"
     } else if truncated {
-        "достигнут лимит ответа или контекста"
+        "the response or context limit was reached"
     } else if off_template {
-        "ответ не соответствует шаблону"
+        "the response did not follow the required format"
     } else {
-        "провайдер вернул пустой ответ"
+        "the provider returned an empty response"
     };
-    format!("не удалось завершить сжатие: {detail}; полная история сохранена")
+    format!("Could not complete compaction: {detail}; full history was preserved")
 }
 
 /// Estimate the complete model-facing input, excluding reserved output tokens.
@@ -862,6 +884,53 @@ mod tests {
         assert_eq!(recent_boundary(&messages, 0, 1000).unwrap(), Some(1));
         assert!(recent_boundary(&messages[..2], 0, 1000).unwrap().is_none());
     }
+    #[test]
+    fn clipping_reports_the_exact_unicode_character_count() {
+        for len in [2_000, 2_001, 3_900, 4_000, 8_000] {
+            let input = "界".repeat(len);
+            let clipped = clip(&input);
+            if len == TRANSCRIPT_CLIP {
+                assert_eq!(clipped, input);
+            } else {
+                let mut lines = clipped.lines();
+                assert_eq!(lines.next().unwrap().chars().count(), 1_000);
+                assert!(lines
+                    .next()
+                    .unwrap()
+                    .contains(&format!("{} characters omitted", len - 2_000)));
+                assert_eq!(lines.next().unwrap().chars().count(), 1_000);
+            }
+        }
+    }
+
+    #[test]
+    fn recent_boundary_keeps_separately_recorded_parallel_calls() {
+        let call = |id: &str| Message {
+            role: Role::Assistant,
+            content: vec![Content::ToolUse {
+                id: id.into(),
+                name: "Read".into(),
+                input: serde_json::json!({}),
+            }],
+        };
+        let result = |id: &str| Message {
+            role: Role::User,
+            content: vec![Content::ToolResult {
+                tool_use_id: id.into(),
+                content: "output".into(),
+                is_error: false,
+            }],
+        };
+        let messages = vec![
+            Message::text(Role::User, "older task"),
+            call("a"),
+            call("b"),
+            result("a"),
+            result("b"),
+        ];
+        assert_eq!(recent_boundary(&messages, 0, 1).unwrap(), Some(1));
+    }
+
     #[test]
     fn compaction_retains_real_user_requests_but_not_tool_results() {
         let messages = vec![
@@ -983,6 +1052,25 @@ mod tests {
             "context estimate, {rounds} runs: previous={previous:?}, streaming={streaming:?}"
         );
     }
+    #[test]
+    fn disabling_automatic_compaction_keeps_older_tool_results_unchanged() {
+        let mut messages = vec![Message {
+            role: Role::User,
+            content: vec![Content::ToolResult {
+                tool_use_id: "call1".into(),
+                content: "x".repeat(6_000),
+                is_error: false,
+            }],
+        }];
+        for _ in 0..10 {
+            messages.push(Message::text(Role::Assistant, "recent"));
+        }
+        let mut compaction = Compaction::new(4_096, 0.9);
+        assert_ne!(compaction.projection(&messages).unwrap(), messages);
+        compaction.set_automatic(false);
+        assert_eq!(compaction.projection(&messages).unwrap(), messages);
+    }
+
     #[test]
     fn trims_unicode_without_losing_result_id() {
         let mut messages = vec![Message {

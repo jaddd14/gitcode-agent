@@ -10,12 +10,12 @@ use futures_util::StreamExt;
 use std::io;
 
 const LEVELS: [(&str, &str); 6] = [
-    ("default", "Настройка провайдера по умолчанию"),
-    ("low", "Быстрые ответы для простых задач"),
-    ("medium", "Баланс скорости и глубины рассуждения"),
-    ("high", "Больше внимания сложным задачам"),
-    ("xhigh", "Очень глубокое рассуждение для сложной работы"),
-    ("max", "Наибольшая глубина, если поддерживается моделью"),
+    ("default", "Use the provider default"),
+    ("low", "Fast responses for simpler tasks"),
+    ("medium", "Balance speed and depth"),
+    ("high", "More reasoning for complex tasks"),
+    ("xhigh", "Deeper reasoning for demanding work"),
+    ("max", "Highest depth when the model supports it"),
 ];
 
 fn rows(
@@ -30,7 +30,7 @@ fn rows(
     let width = width.max(1);
     let mut out = vec![picker::heading(
         &format!(
-            "  Уровень рассуждения · {}",
+            "  Reasoning effort · {}",
             super::plain(model).replace('\n', " ")
         ),
         width,
@@ -47,7 +47,7 @@ fn rows(
             index + 1,
             level,
             if *level == current.unwrap_or("default") {
-                " (текущий)"
+                " (current)"
             } else {
                 ""
             }
@@ -73,7 +73,7 @@ fn rows(
     }
     out.push(String::new());
     out.push(picker::text(
-        "  ↑↓ выбрать   enter применить   esc назад",
+        "  ↑↓ Choose   Enter Apply   Esc Back",
         width,
         theme.placeholder,
         mode,
@@ -134,8 +134,8 @@ mod tests {
             let lines = rows("gpt-6.1-sol", Some("xhigh"), 4, width, 18, ColorMode::None);
             let text = lines.join("\n");
             assert!(text.contains("gpt-6.1-sol"));
-            assert!(text.contains("› 5. xhigh (текущий)"));
-            assert!(text.contains("enter применить"));
+            assert!(text.contains("› 5. xhigh (current)"));
+            assert!(text.contains("Enter Apply"));
             assert!(!text.contains('╭'));
             assert!(lines.iter().all(|line| line.width() <= width));
         }

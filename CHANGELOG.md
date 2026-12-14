@@ -2,6 +2,32 @@
 
 All notable changes are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [5.0.0] - 2026-12-14
+
+### Terminal polish
+
+- Place one quiet mixed tool receipt before the related response. Keep full commands and results in the expandable transcript; show elapsed time after completed responses.
+- Refine response Markdown, settings and the fixed activity row in Rose and Black without moving the input prompt. The English interface keeps model replies in the conversation language.
+
+### Added
+
+- Compact Ray startup header, a neutral Black theme, and a theme picker which fits a 24-line terminal.
+- Grouped activity in the main chat and an expandable, scrollable Ctrl+O transcript with the detailed tool results.
+- JSONL tool-start, tool-result and terminal-error events for headless use.
+- Explicit private project and account memory controls. New sessions get descriptive titles without changing existing titles.
+
+### Fixed
+
+- Preserve accepted response text on screen, in history and after reconnect; do not retain discarded text after a transient provider retry. Keep activity and retry status in a fixed row, follow the last answer on demand, and retain the scroll position while reading earlier messages.
+- Persist tool outcomes and prompts in order. Keep shell commands in the foreground by default and let Ctrl+G detach the same running command by job ID without making an automatic model request. Preserve complete requests through compaction and interruption.
+- Keep provider profile, model, authentication and usage attribution consistent. Report credential sources without revealing secrets, handle no-key local providers, and use supported reasoning and message formats.
+- Show both staged and unstaged changes in Git previews. Report exact edits, truncation and command failures, and use the correct time windows in the text usage report.
+- Keep live command previews steady while the provider is quiet and group rapid calls before the next response.
+- Ask before sending an existing conversation to another provider. Refresh the header after model changes and support pasting into model search.
+- Keep healthy conversations available in `/resume` and `--continue` when another saved chat is damaged.
+- On Unix, stop the foreground shell on termination and preserve completed tool results without replaying interrupted commands on resume.
+- Verify Linux release binaries against glibc 2.34 before packaging. Run native terminal disconnect and reattachment checks as part of Linux release verification.
+
 ## [0.4.8] - 2026-11-25
 
 ### Fixed

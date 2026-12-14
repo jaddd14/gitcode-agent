@@ -1,6 +1,9 @@
 name: Security
 on:
+  workflow_call:
+  # Tag releases run this through Deploy; do not race the called check.
   push:
+    branches: ['**']
   pull_request:
   schedule:
     - cron: '23 6 * * 1'

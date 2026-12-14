@@ -49,6 +49,7 @@ fn signed_thinking_replays_verbatim() {
     let Event::ThinkingComplete {
         thinking,
         signature,
+        ..
     } = events.into_iter().next().unwrap()
     else {
         panic!("missing replay block")

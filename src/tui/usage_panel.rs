@@ -5,7 +5,7 @@ use crate::usage::{UsageEntry, UsageSummary};
 use std::collections::BTreeMap;
 
 /// Period names in display order.
-pub const PERIODS: [&str; 5] = ["Сессия", "Сегодня", "7 дней", "30 дней", "Всё время"];
+pub const PERIODS: [&str; 5] = ["Session", "Today", "7 days", "30 days", "All time"];
 
 /// Render a selected period using only recorded usage, with no invented prices or limits.
 pub fn render(
@@ -39,8 +39,8 @@ pub fn render(
     body.push(String::new());
     if filtered.is_empty() {
         for line in [
-            "В этом периоде пока нет запросов.",
-            "Отправь сообщение модели, затем открой /usage.",
+            "No requests in this period yet.",
+            "Send a message, then open /usage again.",
         ] {
             body.extend(wrap_text(line, inner));
         }
@@ -53,17 +53,17 @@ pub fn render(
     let cost = cost_label(&summary);
     let metrics = [
         format!(
-            " Запросы: {} · Токены вход / выход: {estimated}{} / {estimated}{}",
+            " Requests: {} · Tokens in / out: {estimated}{} / {estimated}{}",
             summary.requests, summary.input_tokens, summary.output_tokens
         ),
         format!(
-            " Кэш чтение / запись: {} / {} · Попадания кэша: {:.1}%",
+            " Cache read / write: {} / {} · Cache hit rate: {:.1}%",
             summary.cache_read_tokens,
             summary.cache_write_tokens,
             summary.cache_hit_rate * 100.0
         ),
         format!(
-            " Стоимость: {cost} · Средняя скорость: {:.1} ток/с",
+            " Cost: {cost} · Average speed: {:.1} tok/s",
             summary.avg_tokens_per_sec
         ),
     ];
@@ -73,7 +73,7 @@ pub fn render(
     if summary.unpriced_requests > 0 {
         body.extend(wrap_text(
             &format!(
-                "Цена модели не задана: {} из {} запросов; стоимость неполная.",
+                "Unpriced requests: {} of {}. Cost is incomplete.",
                 summary.unpriced_requests, summary.requests
             ),
             inner,
@@ -82,7 +82,7 @@ pub fn render(
     if filtered.is_empty() {
         return finish(body, width);
     }
-    for (title, by_agent) in [("По моделям", false), ("По агентам", true)] {
+    for (title, by_agent) in [("By model", false), ("By agent", true)] {
         let mut groups = BTreeMap::<String, Vec<UsageEntry>>::new();
         for entry in &filtered {
             groups
@@ -111,7 +111,7 @@ pub fn render(
         body.push(title.into());
         body.extend(
             Table {
-                headers: &["Имя", "Запросы", "Вход", "Выход", "Стоимость"],
+                headers: &["Name", "Requests", "In", "Out", "Cost"],
                 rows: &rows,
                 numeric: &[1, 2, 3, 4],
             }
@@ -121,9 +121,9 @@ pub fn render(
     body.push(String::new());
     body.push(
         if cost_chart {
-            "За 14 дней · стоимость, USD"
+            "Last 14 days · cost (USD)"
         } else {
-            "За 14 дней · токены"
+            "Last 14 days · tokens"
         }
         .into(),
     );
@@ -138,7 +138,7 @@ pub fn render(
             let mut label = utc_date(date);
             let value = if cost_chart {
                 if summary.unpriced_requests > 0 {
-                    label.push_str(" (неполная)");
+                    label.push_str(" (partial)");
                 }
                 if summary.requests > 0 && summary.unpriced_requests == summary.requests {
                     f64::NAN
@@ -161,21 +161,21 @@ pub fn render(
         Glyphs::detect(),
     ));
     body.extend(wrap_text(
-        "Лимиты: Провайдер не передал заголовки лимитов.",
+        "Limits: The provider did not send rate-limit headers.",
         inner,
     ));
     finish(body, width)
 }
 
 fn finish(body: Vec<String>, width: usize) -> Vec<String> {
-    let mut rows = vec![super::clip("  Использование", width)];
+    let mut rows = vec![super::clip("  Usage", width)];
     rows.extend(
         body.into_iter()
             .map(|row| super::clip(&format!("  {row}"), width)),
     );
     rows.push(String::new());
     rows.push(super::clip(
-        "  esc закрыть   ↑↓ прокрутка   ←→ период   t график",
+        "  Esc close  ↑↓ scroll  ←→ tabs  t chart",
         width,
     ));
     rows

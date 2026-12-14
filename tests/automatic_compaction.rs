@@ -189,7 +189,7 @@ async fn failed_summary_keeps_original_checkpoint() {
         .run_with_checkpoint(history.clone(), None, Some(&checkpoint))
         .await
         .unwrap_err();
-    assert!(error.contains("не удалось сжать контекст"));
+    assert!(error.contains("Could not compact context"));
     let recovered = checkpoint.interrupted("");
     assert_eq!(&recovered[..history.len()], history.as_slice());
     server.await.unwrap();
@@ -373,7 +373,7 @@ async fn refused_summary_is_not_retried_or_accepted() {
         .await
         .unwrap_err();
     assert!(
-        error.contains("отклонено") && error.contains("история сохранена"),
+        error.contains("rejected compaction") && error.contains("history was preserved"),
         "{error}"
     );
     assert_eq!(
@@ -446,7 +446,7 @@ async fn explicit_compact_generates_checkpoint_without_mutating_history() {
     .unwrap()
     .unwrap()
     .join("\n");
-    assert!(card.contains("Контекст сжат"), "{card}");
+    assert!(card.contains("Context reduced"), "{card}");
     assert_eq!(messages, original);
     assert!(agent.compaction.snapshot(&messages).unwrap().is_some());
     assert_eq!(agent.compaction.take_manual_usage().len(), 1);
@@ -522,8 +522,49 @@ async fn oversized_summary_does_not_replace_smaller_context() {
         .compact(&client, &request, None, None)
         .await
         .unwrap_err();
-    assert!(error.contains("не уменьшило"), "{error}");
+    assert!(error.contains("did not reduce context"), "{error}");
     assert_eq!(request.messages, original);
     assert!(compaction.snapshot(&original).unwrap().is_none());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn template_reminder_cannot_accept_a_truncated_checkpoint() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for response in [
+            summary_response("missing headings", "end_turn"),
+            summary_response("## Objective\n- unfinished", "max_tokens"),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_json_request(&mut socket).await;
+            socket
+                .write_all(
+                    format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let client = Client::new(
+        &format!("http://{address}"),
+        None,
+        false,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let request = oversized_request();
+    let mut compaction = Compaction::new(10_000, 0.9);
+    let error = compaction
+        .compact(&client, &request, None, None)
+        .await
+        .unwrap_err();
+    assert!(error.contains("the response or context limit was reached"));
+    assert!(compaction.snapshot(&request.messages).unwrap().is_none());
     server.await.unwrap();
 }

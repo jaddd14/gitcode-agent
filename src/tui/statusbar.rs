@@ -49,6 +49,18 @@ pub(crate) fn update_context(
         .map(|estimate| estimate.ratio() * 100.0);
 }
 
+/// Current phase of the active turn, independent of total elapsed time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TurnActivity {
+    /// The model is preparing its next output.
+    #[default]
+    Thinking,
+    /// The model is producing visible response text.
+    Responding,
+    /// The model asked the local tool executor to do work.
+    Tools,
+}
+
 /// Provider-independent values for the always-visible live status row.
 #[derive(Debug, Clone, Default)]
 pub struct Status {
@@ -70,6 +82,8 @@ pub struct Status {
     pub output: u64,
     /// Output from the current turn, excluding earlier turns.
     pub turn_output: u64,
+    /// Whether current-turn output includes a local or provider estimate.
+    pub turn_output_estimated: bool,
     /// Whether the displayed live output count includes an estimate.
     pub output_estimated: bool,
     /// Cache read tokens reported so far.
@@ -86,8 +100,16 @@ pub struct Status {
     pub cost_usd: Option<f64>,
     /// Whether an active provider turn is currently running.
     pub busy: bool,
+    /// Current tool activity, updated in the fixed composer status slot.
+    pub tool_activity: Option<String>,
+    /// A real attached foreground command can move to the background.
+    pub can_background: bool,
     /// The active request is summarizing earlier conversation.
     pub compacting: bool,
+    /// Current step within the active turn.
+    pub activity: TurnActivity,
+    /// Millisecond offset in the turn when the current step began.
+    pub activity_since_ms: u64,
     /// Elapsed wall-clock seconds for the active turn.
     pub elapsed_secs: u64,
     /// Milliseconds used to animate the active indicator.
@@ -122,6 +144,34 @@ pub fn compact(value: u64) -> String {
     }
 }
 impl Status {
+    pub(crate) fn begin_activity(&mut self, activity: TurnActivity) {
+        self.activity = activity;
+        self.activity_since_ms = self.elapsed_millis;
+    }
+
+    /// The single active row. A reconnect overrides the current work phase.
+    pub fn activity_label(&self) -> Option<String> {
+        if let Some(notice) = &self.retry_notice {
+            return Some(notice.clone());
+        }
+        if !self.busy {
+            return None;
+        }
+        if self.compacting {
+            return Some("Compacting context…".into());
+        }
+        Some(match self.activity {
+            TurnActivity::Thinking => {
+                match self.elapsed_millis.saturating_sub(self.activity_since_ms) / 1000 {
+                    0..=9 => "Thinking…".into(),
+                    _ => "Still thinking…".into(),
+                }
+            }
+            TurnActivity::Responding => "Responding…".into(),
+            TurnActivity::Tools => "Running tools…".into(),
+        })
+    }
+
     /// Render safely at the current width, preserving compact counters before metadata.
     pub fn line(&self, width: usize) -> String {
         let rate = self
@@ -151,43 +201,56 @@ impl Status {
             self.branch,
             if self.dirty { "*" } else { "" }
         );
-        let parts = [
-            format!(
-                "✿ {}{}",
-                self.model,
-                self.effort
-                    .as_ref()
-                    .map_or_else(String::new, |value| format!(" {value}"))
-            ),
-            format!(
-                "{}↑ {}{}↓",
-                compact(self.input),
-                if self.output_estimated { "~" } else { "" },
-                compact(self.output)
-            ),
-            format!("кэш {}", compact(self.cache_read)),
-            format!("{rate} ток/с"),
+        let tokens = format!(
+            "{}↑ {}{}↓",
+            compact(self.input),
+            if self.output_estimated { "~" } else { "" },
+            compact(self.output)
+        );
+        let effort = self
+            .effort
+            .as_ref()
+            .map_or_else(String::new, |value| format!(" {value}"));
+        let model_width = self.model.width() + effort.width();
+        let right =
+            if right.width() + tokens.width() + model_width + 3 + usize::from(!right.is_empty())
+                <= width
+            {
+                right
+            } else {
+                String::new()
+            };
+        let budget = width.saturating_sub(right.width() + usize::from(!right.is_empty()));
+        let model_budget = budget.saturating_sub(tokens.width() + 3);
+        let model = super::widgets::ellipsis(
+            &self.model,
+            model_budget.saturating_sub(effort.width()),
+            super::widgets::Glyphs::detect().ascii,
+        );
+        let model = if model.is_empty() {
+            model
+        } else {
+            format!("{model}{effort}")
+        };
+        let mut left = if model.is_empty() {
+            clip(&tokens, budget)
+        } else {
+            format!("{model} │ {tokens}")
+        };
+        for part in [
+            format!("cache {}", compact(self.cache_read)),
+            format!("{rate} tok/s"),
             if self.background_jobs == 0 {
                 cost
             } else {
-                format!("{} в фоне", self.background_jobs)
+                format!("{} in background", self.background_jobs)
             },
-        ];
-        let budget = width.saturating_sub(right.width() + 1);
-        let mut left = String::new();
-        for part in parts {
-            let candidate = if left.is_empty() {
-                part
-            } else {
-                format!("{left} │ {part}")
-            };
-            if candidate.width() > budget {
+        ] {
+            if left.width() + 3 + part.width() > budget {
                 break;
             }
-            left = candidate;
-        }
-        if right.width() >= width {
-            return clip(&right, width);
+            left.push_str(" │ ");
+            left.push_str(&part);
         }
         format!(
             "{}{right}",

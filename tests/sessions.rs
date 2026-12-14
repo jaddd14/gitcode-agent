@@ -76,6 +76,48 @@ fn resume_list_skips_empty_sessions_without_deleting_them() {
 }
 
 #[test]
+fn broken_committed_record_does_not_hide_healthy_chats_or_mutate_the_journal() {
+    let f = Fixture::new();
+    let store = f.store();
+    let old = store.create("Older", None).unwrap();
+    let latest = store.create("Latest", None).unwrap();
+    for chat in [&old, &latest] {
+        store
+            .append(&chat.id, &Message::text(Role::User, "saved"))
+            .unwrap();
+    }
+    let healthy = store.list_nonempty().unwrap();
+    let broken = store.create("Broken", None).unwrap();
+    store
+        .append(&broken.id, &Message::text(Role::User, "not a fallback"))
+        .unwrap();
+    let damaged_path = f.path(&store, &broken.id);
+    OpenOptions::new()
+        .append(true)
+        .open(&damaged_path)
+        .unwrap()
+        .write_all(b"broken record\n")
+        .unwrap();
+    let before = fs::read(&damaged_path).unwrap();
+    let _empty = store.create("Empty", None).unwrap();
+    assert_eq!(store.list().unwrap().len(), 3);
+    let candidates = store.list_nonempty().unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[0].id, healthy[0].id);
+    assert_eq!(candidates[1].id, healthy[1].id);
+    assert_eq!(store.resumable().unwrap().skipped_invalid, 1);
+    let error = store.resume(&broken.id).unwrap_err().to_string();
+    assert!(
+        error.contains(&broken.id) && error.contains("line 3"),
+        "{error}"
+    );
+    assert!(store
+        .append(&broken.id, &Message::text(Role::User, "no repair"))
+        .is_err());
+    assert_eq!(fs::read(&damaged_path).unwrap(), before);
+}
+
+#[test]
 fn canonical_storage_paths_are_checked_after_the_root_is_complete() {
     let f = Fixture::new();
     let home = fs::canonicalize(&f.home).unwrap();
@@ -271,6 +313,14 @@ fn corrupt_complete_records_missing_header_and_future_schema_fail_closed() {
     fs::write(&path, bytes).unwrap();
     assert!(store.resume(&s.id).is_err());
     assert!(store.list().is_err());
+    // An empty chat is created when the TUI starts. It must not turn a failure
+    // into an empty or misleadingly successful --continue.
+    store.create_auto(None).unwrap();
+    let error = store.list_nonempty().unwrap_err().to_string();
+    assert!(
+        error.contains("No recoverable chats") && error.contains("logs: 5"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -326,6 +376,7 @@ fn private_modes_symlinks_hardlinks_and_unsafe_existing_modes() {
     symlink(&path, &alias).unwrap();
     assert!(store.resume("alias").is_err());
     assert!(store.list().is_err());
+    assert!(store.list_nonempty().is_err());
     fs::remove_file(alias).unwrap();
     let hardlink = f.base.join("hardlink");
     fs::hard_link(&path, &hardlink).unwrap();
@@ -482,7 +533,7 @@ fn memory_depth_and_file_count_limits_and_home_equals_project() {
 }
 
 #[test]
-fn generic_session_titles_show_first_user_prompt_in_the_picker_index() {
+fn old_generic_titles_are_never_backfilled_for_the_picker() {
     let f = Fixture::new();
     let store = f.store();
     let session = store
@@ -495,10 +546,99 @@ fn generic_session_titles_show_first_user_prompt_in_the_picker_index() {
         )
         .unwrap();
     let list = store.list().unwrap();
-    assert_eq!(list[0].metadata.title, "Найди ошибку в проекте");
+    assert_eq!(list[0].metadata.title, "gitcode session");
     assert_eq!(list[0].metadata.branch.as_deref(), Some("main"));
     assert_eq!(
         store.resume(&session.id).unwrap().metadata.title,
         "gitcode session"
     );
+}
+
+#[test]
+fn fresh_titles_are_durable_safe_and_do_not_override_manual_edits() {
+    let f = Fixture::new();
+    let store = f.store();
+    let session = store.create_auto(Some("main".into())).unwrap();
+    store
+        .append(&session.id, &Message::text(Role::User, "Hello!"))
+        .unwrap();
+    assert_eq!(
+        store.resume(&session.id).unwrap().metadata.title,
+        "New chat"
+    );
+    store
+        .append(
+            &session.id,
+            &Message::text(
+                Role::User,
+                "Исправь тесты.\nAuthorization: Bearer synthetic-secret\u{1b}[7m",
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        store.resume(&session.id).unwrap().metadata.title,
+        "Исправление · Тесты"
+    );
+    assert_eq!(
+        store.list_nonempty().unwrap()[0].metadata.title,
+        "Исправление · Тесты"
+    );
+    store
+        .append(
+            &session.id,
+            &Message::text(Role::User, "Add documentation."),
+        )
+        .unwrap();
+    assert_eq!(
+        store.resume(&session.id).unwrap().metadata.title,
+        "Исправление · Тесты"
+    );
+
+    let named = store.create_auto(None).unwrap();
+    store.update_metadata(&named.id, "New chat", None).unwrap();
+    store
+        .append(&named.id, &Message::text(Role::User, "Fix Windows build."))
+        .unwrap();
+    assert_eq!(store.resume(&named.id).unwrap().metadata.title, "New chat");
+}
+
+#[test]
+fn semantic_title_claim_is_once_and_a_manual_edit_wins_even_with_the_same_title() {
+    let store = Fixture::new();
+    let store = store.store();
+    let new = store.create_auto(None).unwrap();
+    let ask = Message::text(
+        Role::User,
+        "Please plan a welcoming community garden itinerary for retired volunteers.",
+    );
+    store.append(&new.id, &ask).unwrap();
+    assert_eq!(
+        store.resume(&new.id).unwrap().metadata.title,
+        "Project work"
+    );
+    assert!(!store.claim_title_refinement(&new.id, 1).unwrap());
+    assert!(store.claim_title_refinement(&new.id, 0).unwrap());
+    assert!(!store.claim_title_refinement(&new.id, 0).unwrap());
+    store
+        .update_metadata(&new.id, "Project work", None)
+        .unwrap();
+    store
+        .finish_title_refinement(&new.id, "Community garden visit".into())
+        .unwrap();
+    assert_eq!(
+        store.resume(&new.id).unwrap().metadata.title,
+        "Project work"
+    );
+
+    let new = store.create_auto(None).unwrap();
+    store.append(&new.id, &ask).unwrap();
+    assert!(store.claim_title_refinement(&new.id, 0).unwrap());
+    store
+        .finish_title_refinement(&new.id, "Community garden visit".into())
+        .unwrap();
+    assert_eq!(
+        store.resume(&new.id).unwrap().metadata.title,
+        "Community garden visit"
+    );
+    assert!(!store.claim_title_refinement(&new.id, 0).unwrap());
 }

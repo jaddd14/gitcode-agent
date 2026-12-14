@@ -20,6 +20,16 @@ pub enum Protocol {
     OpenaiResponses,
 }
 
+/// How an authenticated profile places credentials on the wire.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderAuth {
+    /// Explicit x-api-key authentication.
+    ApiKey,
+    /// Explicit Authorization: Bearer authentication.
+    Bearer,
+}
+
 /// Provider endpoint without inline authentication secrets.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -30,7 +40,16 @@ pub struct Provider {
     pub base_url: String,
     /// Wire format.
     pub protocol: Protocol,
-    /// Environment variable containing the key.
+    /// Authentication style; omitted means the protocol's usual style.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<ProviderAuth>,
+    /// Profile's fallback model, below CLI/environment and saved model choices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional compatibility adjustments for Chat Completions relays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_quirks: Option<crate::provider::registry::Quirks>,
+    /// Environment variable containing the key. An empty name configures no auth.
     pub api_key_env: String,
     /// Enable prompt caching on supported official endpoints.
     pub prompt_cache: bool,
@@ -46,6 +65,9 @@ impl Default for Provider {
             name: "anthropic".into(),
             base_url: "https://api.anthropic.com".into(),
             protocol: Protocol::Anthropic,
+            auth: None,
+            model: None,
+            chat_quirks: None,
             api_key_env: "ANTHROPIC_API_KEY".into(),
             prompt_cache: true,
             timeout_seconds: 120,
@@ -54,11 +76,99 @@ impl Default for Provider {
     }
 }
 
+impl Provider {
+    /// Construct a transport with all options belonging to this exact active profile.
+    pub fn client(
+        &self,
+        secret: Option<crate::credentials::Secret>,
+    ) -> std::result::Result<crate::provider::transport::Client, String> {
+        let bearer = match self.auth {
+            Some(ProviderAuth::ApiKey) => false,
+            Some(ProviderAuth::Bearer) => true,
+            None => self.protocol != Protocol::Anthropic,
+        };
+        let mut client = crate::provider::transport::Client::with_protocol(
+            &self.base_url,
+            secret,
+            bearer,
+            std::time::Duration::from_secs(self.timeout_seconds),
+            self.protocol,
+        )?;
+        client.set_prompt_cache(self.prompt_cache);
+        if self.auth.is_some() {
+            client.disable_legacy_models_auth();
+        }
+        if let Some(quirks) = self.chat_quirks.as_ref() {
+            client.set_chat_quirks(quirks.clone());
+        }
+        Ok(client)
+    }
+
+    /// Does this menu entry identify the same actual endpoint and auth settings?
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.base_url == other.base_url
+            && self.protocol == other.protocol
+            && self.auth == other.auth
+            && self.api_key_env == other.api_key_env
+    }
+}
+
+fn validate_provider(provider: &Provider, source: &Path, key: &str) -> Result<()> {
+    for (field, ok, reason) in [
+        (
+            "name",
+            !provider.name.trim().is_empty()
+                && provider.name.len() <= 64
+                && !provider.name.chars().any(char::is_control),
+            "must be nonempty and at most 64 bytes",
+        ),
+        (
+            "base_url",
+            crate::provider::transport::parse_base_url(&provider.base_url).is_ok(),
+            "must be an HTTP(S) URL without credentials, query, or fragment",
+        ),
+        (
+            "api_key_env",
+            provider.api_key_env.len() <= 255
+                && provider
+                    .api_key_env
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+            "must be an environment variable name or empty for a keyless endpoint",
+        ),
+        (
+            "model",
+            provider.model.as_deref().is_none_or(|model| {
+                !model.trim().is_empty()
+                    && model.len() <= 512
+                    && !model.chars().any(char::is_control)
+            }),
+            "must be a nonempty model identifier or omitted",
+        ),
+        (
+            "max_tokens",
+            provider.max_tokens >= 1024,
+            "must be at least 1024 tokens",
+        ),
+        (
+            "timeout_seconds",
+            (1..=600).contains(&provider.timeout_seconds),
+            "must be between 1 and 600",
+        ),
+    ] {
+        if !ok {
+            return Err(invalid(source, &format!("{key}.{field}"), reason));
+        }
+    }
+    Ok(())
+}
+
 /// Runtime options resolved from all supported layers.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Default user-facing language, ru or en.
+    /// Legacy model language hint, ru or en. This does not select the CLI language.
     pub language: String,
     /// Selected model identifier.
     pub model: String,
@@ -157,22 +267,6 @@ impl Config {
                 (1..=50).contains(&self.mouse_scroll_speed),
                 "must be between 1 and 50 rows",
             ),
-            (
-                "provider.max_tokens",
-                self.provider.max_tokens >= 1024,
-                "must be at least 1024 tokens",
-            ),
-            (
-                "provider.timeout_seconds",
-                self.provider.timeout_seconds > 0 && self.provider.timeout_seconds <= 600,
-                "must be between 1 and 600",
-            ),
-            (
-                "provider.base_url",
-                self.provider.base_url.starts_with("https://")
-                    || self.provider.base_url.starts_with("http://"),
-                "must be an HTTP(S) URL",
-            ),
         ] {
             if !valid {
                 return Err(invalid(source, key, reason));
@@ -201,36 +295,9 @@ impl Config {
                 "at most 32 saved providers are allowed",
             ));
         }
+        validate_provider(&self.provider, source, "provider")?;
         for provider in &self.providers {
-            if provider.name.trim().is_empty() || provider.name.len() > 64 {
-                return Err(invalid(
-                    source,
-                    "providers.name",
-                    "must be nonempty and at most 64 bytes",
-                ));
-            }
-            if !(provider.base_url.starts_with("https://")
-                || provider.base_url.starts_with("http://"))
-            {
-                return Err(invalid(
-                    source,
-                    "providers.base_url",
-                    "must be an HTTP(S) URL",
-                ));
-            }
-            // Saved profiles hold the lookup name only, never a secret.
-            if provider.api_key_env.contains('=')
-                || provider
-                    .api_key_env
-                    .bytes()
-                    .any(|byte| !(byte.is_ascii_alphanumeric() || byte == b'_'))
-            {
-                return Err(invalid(
-                    source,
-                    "providers.api_key_env",
-                    "must be an environment variable name",
-                ));
-            }
+            validate_provider(provider, source, "providers")?;
         }
         let provider_names: std::collections::BTreeSet<_> = self
             .providers
@@ -357,10 +424,17 @@ pub fn load(
                                 "environment interpolation requires trusted project configuration",
                             ));
                         }
+                        if layer.get("providers").is_some() {
+                            return Err(invalid(
+                                &path,
+                                "providers",
+                                "project cannot define saved providers without explicit user trust",
+                            ));
+                        }
                         if let Some(provider) =
                             layer.get("provider").and_then(toml::Value::as_table)
                         {
-                            for key in ["base_url", "api_key_env"] {
+                            for key in ["base_url", "protocol", "auth", "api_key_env"] {
                                 if provider.get(key).is_some_and(|candidate| {
                                     value.get("provider").and_then(|v| v.get(key))
                                         != Some(candidate)
@@ -575,6 +649,7 @@ pub fn save_provider(home: &Path, mut profile: Provider) -> Result<()> {
         }
         Err(error) => return Err(io("read configuration", &path, error)),
     };
+    validate_provider(&profile, &path, "provider")?;
     let table = value
         .as_table_mut()
         .ok_or_else(|| invalid(&path, "root", "expected a table"))?;
@@ -588,6 +663,13 @@ pub fn save_provider(home: &Path, mut profile: Provider) -> Result<()> {
     let encoded_profile = toml::Value::try_from(profile.clone())
         .map_err(|_| invalid(&path, "provider", "cannot encode provider"))?;
     profiles.retain(|saved| saved.name != profile.name);
+    if profiles.len() >= 32 {
+        return Err(invalid(
+            &path,
+            "providers",
+            "at most 32 saved providers are allowed",
+        ));
+    }
     profiles.push(std::mem::take(&mut profile));
     let encoded_profiles = toml::Value::try_from(profiles)
         .map_err(|_| invalid(&path, "providers", "cannot encode providers"))?;
