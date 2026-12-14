@@ -27,6 +27,8 @@ All notable changes are documented here. This project follows [Keep a Changelog]
 - Keep healthy conversations available in `/resume` and `--continue` when another saved chat is damaged.
 - On Unix, stop the foreground shell on termination and preserve completed tool results without replaying interrupted commands on resume.
 - Verify Linux release binaries against glibc 2.34 before packaging. Run native terminal disconnect and reattachment checks as part of Linux release verification.
+- Include the active model route in requests across all three provider protocols.
+- Update serde_json to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659.
 
 ## [0.4.8] - 2026-11-25
 

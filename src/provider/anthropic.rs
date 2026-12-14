@@ -90,11 +90,11 @@ pub fn encode(request: &Request, cache: bool) -> Result<Value, String> {
     let system = if cache {
         json!([{
             "type":"text",
-            "text":request.system,
+            "text":request.system_with_model(),
             "cache_control":{"type":"ephemeral"},
         }])
     } else {
-        json!(request.system)
+        json!(request.system_with_model())
     };
     if cache {
         apply_message_cache_breakpoints(&mut messages);

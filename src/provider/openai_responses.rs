@@ -39,7 +39,7 @@ pub fn encode(request: &Request) -> Result<Value, String> {
     }
     let tools:Vec<_>=request.tools.iter().map(|t|json!({"type":"function","name":t.name,"description":t.description,"parameters":t.input_schema})).collect();
     Ok(
-        json!({"model":request.model,"instructions":request.system,"input":input,"tools":tools,"max_output_tokens":request.max_tokens,"stream":true,"store":false,"include":["reasoning.encrypted_content"]}),
+        json!({"model":request.model,"instructions":request.system_with_model(),"input":input,"tools":tools,"max_output_tokens":request.max_tokens,"stream":true,"store":false,"include":["reasoning.encrypted_content"]}),
     )
 }
 

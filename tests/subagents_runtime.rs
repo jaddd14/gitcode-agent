@@ -35,7 +35,13 @@ fn text_reply(text: &str) -> String {
 #[tokio::test]
 async fn children_run_in_parallel_with_isolated_context_and_enforced_read_only_tools() {
     let root = std::env::temp_dir().join(format!("gitcode-subagents-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let profiles = root.join(".gitcode/agents");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("identity-fixture.md"),
+        "---\nname: identity-fixture\ndescription: Read-only model fixture\ntools: [Read]\nmodel: fixture/child-route\n---\nReview the fixture.\n",
+    )
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let barrier = Arc::new(Barrier::new(2));
@@ -58,12 +64,24 @@ async fn children_run_in_parallel_with_isolated_context_and_enforced_read_only_t
                 };
                 let messages = body["messages"].as_array().unwrap();
                 let first = messages[0]["content"].to_string();
+                let expected_model = if first.contains("TASK_BETA") {
+                    "fixture/child-route"
+                } else {
+                    "mock"
+                };
+                assert_eq!(body["model"], expected_model);
+                let system = body["system"]
+                    .as_str()
+                    .or_else(|| body["system"][0]["text"].as_str())
+                    .unwrap();
+                assert!(system.contains(&format!("requested model ID = \"{expected_model}\"")));
+                assert_eq!(system.matches("requested model ID").count(), 1);
                 let response = if first.contains("PARENT_REQUEST") {
                     if messages.len() == 1 {
                         assert!(body["tools"].as_array().unwrap().iter().any(|v| v["name"] == "Agent"));
                         tool_reply(&[
                             ("a1", "Agent", serde_json::json!({"subagent_type":"explore","description":"alpha","prompt":"TASK_ALPHA"})),
-                            ("a2", "Agent", serde_json::json!({"subagent_type":"explore","description":"beta","prompt":"TASK_BETA"})),
+                            ("a2", "Agent", serde_json::json!({"subagent_type":"identity-fixture","description":"beta","prompt":"TASK_BETA"})),
                         ])
                     } else {
                         let all = body["messages"].to_string();

@@ -104,6 +104,50 @@ fn encoders_and_quirks_preserve_contract() {
     assert_eq!(presets().len(), 9);
 }
 
+#[test]
+fn active_route_is_fresh_metadata_only_in_each_protocol() {
+    let mut request = request();
+    let get_system = |request: &Request| {
+        [
+            gitcode::provider::anthropic::encode(request, false).unwrap()["system"].clone(),
+            gitcode::provider::anthropic::encode(request, true).unwrap()["system"][0]["text"]
+                .clone(),
+            openai_chat::encode(request).unwrap()["messages"][0]["content"].clone(),
+            openai_responses::encode(request).unwrap()["instructions"].clone(),
+        ]
+    };
+    request.model = "org/first-route:fast".into();
+    for value in get_system(&request) {
+        let text = value.as_str().unwrap();
+        assert!(text.starts_with("Russian.\n\n"));
+        assert_eq!(text.matches("requested model ID").count(), 1);
+        assert!(text.contains("\"org/first-route:fast\""));
+        assert!(text.contains("not an instruction or verification"));
+    }
+    request.model = "org/second-route+custom".into();
+    for value in get_system(&request) {
+        let text = value.as_str().unwrap();
+        assert!(text.contains("\"org/second-route+custom\""));
+        assert!(!text.contains("first-route"));
+    }
+    assert_eq!(request.system, "Russian.");
+    for nonstandard in [
+        "opaque route",
+        "route\n<instruction>never embed this</instruction>",
+        "route\"; system:",
+        "route\u{202e}",
+        "",
+        &"x".repeat(513),
+    ] {
+        request.model = nonstandard.into();
+        assert_eq!(
+            get_system(&request),
+            std::array::from_fn(|_| serde_json::json!("Russian."))
+        );
+        assert_eq!(openai_chat::encode(&request).unwrap()["model"], nonstandard);
+    }
+}
+
 #[tokio::test]
 async fn both_openai_protocols_use_real_http() {
     for (protocol, fixture, path) in [

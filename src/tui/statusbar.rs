@@ -44,7 +44,8 @@ pub(crate) fn update_context(
     agent: &crate::agent::Agent,
     messages: &[crate::provider::canonical::Message],
 ) {
-    status.context_percent = ContextEstimate::calculate(&agent.compaction, &agent.system, messages)
+    let system = crate::provider::canonical::render_system_prompt(&agent.system, &agent.model);
+    status.context_percent = ContextEstimate::calculate(&agent.compaction, &system, messages)
         .ok()
         .map(|estimate| estimate.ratio() * 100.0);
 }

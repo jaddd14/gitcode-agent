@@ -109,7 +109,7 @@ impl Tools {
     }
 
     /// Take local completion notices belonging to other sessions.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn take_inactive_completed(&self) -> Vec<BackgroundCompletion> {
         self.jobs.take_completed(false)
     }

@@ -239,15 +239,18 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
-        let mut memory = Memory::open(home.path(), a.path()).unwrap();
+        // On macOS TMPDIR can start at /var, an alias of /private/var.
+        // Resolve only the test-owned home; Memory::open still rejects symlinks.
+        let home_path = home.path().canonicalize().unwrap();
+        let mut memory = Memory::open(&home_path, a.path()).unwrap();
         memory.add_secret(Secret::new("fixture-secret-value".into()));
         memory
             .save(Scope::Account, "Metric fixture-secret-value")
             .unwrap();
         memory.append(Scope::Project, "Cobalt").unwrap();
         memory.append(Scope::Project, "Cobalt").unwrap();
-        let same = Memory::open(home.path(), a.path()).unwrap();
-        let other = Memory::open(home.path(), b.path()).unwrap();
+        let same = Memory::open(&home_path, a.path()).unwrap();
+        let other = Memory::open(&home_path, b.path()).unwrap();
         assert_eq!(same.read(Scope::Project).unwrap(), "Cobalt");
         assert!(other.read(Scope::Project).unwrap().is_empty());
         assert_eq!(same.read(Scope::Account).unwrap(), "Metric [REDACTED]");
@@ -259,5 +262,31 @@ mod tests {
         assert!(same.read(Scope::Project).unwrap().is_empty());
         assert_eq!(remember_request("ЗАПОМНИ, ЧТО метры"), Some("метры"));
         assert_eq!(remember_request("Example: remember that value"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_rejects_symlinked_note_files() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let memory = Memory::open(&home, &home).unwrap();
+        memory.save(Scope::Account, "saved").unwrap();
+        let path = memory.file(Scope::Account);
+        let target = home.join("unrelated.txt");
+        fs::rename(&path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        assert_eq!(
+            memory.read(Scope::Account).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            memory
+                .save(Scope::Account, "replacement")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read_to_string(target).unwrap(), "saved");
     }
 }
