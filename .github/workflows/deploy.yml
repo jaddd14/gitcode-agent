@@ -202,6 +202,12 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config python3 tmux
       - uses: actions/checkout@v4
+      - name: Trust this checkout in the build container
+        run: |
+          # checkout uses a temporary HOME. The build and validation steps
+          # need this one repository in the container's own Git config.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git rev-parse --verify HEAD
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.0
