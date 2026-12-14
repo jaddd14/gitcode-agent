@@ -2,9 +2,9 @@
 
 ## Status
 
-The custom-domain endpoint is **live** at `https://api.samp.team/gitcode/` and serves `latest.json` **0.3.2**, assembled from the published GitHub release of the same tag. Earlier it served 0.3.0, whose Linux archives required glibc 2.39 and aborted with `version 'GLIBC_2.39' not found` on Ubuntu 22.04; that tree remains on disk at `v0.3.0/` for history but nothing points at it any more. The 0.3.2 archives need glibc 2.34, and a clean-home `install.sh` run installs and starts a working binary.
+The release mirror is https://api.samp.team/gitcode/. Before deploying, compare its current latest.json with the published GitHub release. The v5.0.0 manifest must list only the two Linux archives and the Windows x64 archive. Older versioned releases can remain available without being advertised as current.
 
-Publish only after native Linux, macOS and Windows CI, installer smoke jobs, Security and release checks pass. No web-server configuration or service reload is performed by the build scripts.
+For 5.0.0, publish only after native Linux and Windows CI, installer smoke jobs, Security and release checks pass. No web-server configuration or service reload is performed by the build scripts.
 
 ## Rebuilding the served tree
 
@@ -14,7 +14,7 @@ Verify the live endpoint after any upload:
 
 ```sh
 curl -fsS https://api.samp.team/gitcode/latest.json
-curl -fsSI https://api.samp.team/gitcode/v0.3.2/gitcode-x86_64-unknown-linux-gnu.tar.gz
+curl -fsSI https://api.samp.team/gitcode/v5.0.0/gitcode-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 Then install into a throwaway home directory and run `--version`, because a manifest that resolves is not proof that the binary starts on the reader's glibc.
@@ -27,10 +27,10 @@ Then install into a throwaway home directory and run `--version`, because a mani
 After the release assets are published:
 
 ```sh
-sh scripts/assemble-dist.sh 0.3.0
+sh scripts/assemble-dist.sh 5.0.0
 ```
 
-The assembler refuses to overwrite an existing destination, verifies all five downloaded archives against release SHA256SUMS, and writes `dist/gitcode/` with installers, latest.json and versioned archives. Select a new output directory for a second assembly. `dist/` must remain untracked.
+The assembler refuses to overwrite an existing destination, verifies all three downloaded archives (Linux x86-64, Linux ARM64 and Windows x64) against release SHA256SUMS, and writes `dist/gitcode/` with installers, latest.json and versioned archives. Select a new output directory for a second assembly. `dist/` must remain untracked.
 
 Upload to a dedicated static directory, replacing the placeholders:
 

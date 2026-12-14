@@ -49,12 +49,24 @@ impl Drop for Environment {
 }
 
 fn target() -> &'static str {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", _) => "x86_64-pc-windows-msvc",
-        ("macos", "aarch64") => "aarch64-apple-darwin",
-        ("macos", _) => "x86_64-apple-darwin",
-        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
-        _ => "x86_64-unknown-linux-gnu",
+    update::release_target().unwrap()
+}
+
+#[test]
+fn release_targets_are_linux_and_windows_only() {
+    for (os, arch, target) in [
+        ("linux", "x86_64", "x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64", "aarch64-unknown-linux-gnu"),
+        ("windows", "x86_64", "x86_64-pc-windows-msvc"),
+    ] {
+        assert_eq!(update::target_for(os, arch), Some(target));
+    }
+    for (os, arch) in [
+        ("macos", "aarch64"),
+        ("macos", "x86_64"),
+        ("linux", "riscv64"),
+    ] {
+        assert_eq!(update::target_for(os, arch), None);
     }
 }
 

@@ -15,7 +15,7 @@ import unittest
 import zipfile
 
 SCRIPTS = Path(__file__).resolve().parent
-TARGETS = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-apple-darwin', 'aarch64-apple-darwin', 'x86_64-pc-windows-msvc')
+TARGETS = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-pc-windows-msvc')
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -121,13 +121,27 @@ class InstallerTests(unittest.TestCase):
         self.run_installer()
         self.assertEqual(list(self.installed().parent.glob('.gitcode-install.*')), [])
 
-    def test_all_unix_architectures(self):
-        for system, arch in [('Linux', 'x86_64'), ('Linux', 'aarch64'), ('Darwin', 'arm64'), ('Darwin', 'x86_64')]:
-            with self.subTest(system=system, arch=arch):
-                self.set_arch(system, arch)
+    def test_linux_architectures(self):
+        for arch in ('x86_64', 'aarch64'):
+            with self.subTest(arch=arch):
+                self.set_arch('Linux', arch)
                 self.run_installer()
         self.set_arch('Linux', 'riscv64')
         self.run_installer(False)
+
+    def test_darwin_rejected_without_downloading(self):
+        curl = self.bin / 'curl'
+        marker = self.root / 'curl-was-called'
+        self.env['DOWNLOAD_MARKER'] = str(marker)
+        curl.write_text('#!/bin/sh\ntouch "$DOWNLOAD_MARKER"\nexit 1\n')
+        curl.chmod(0o755)
+        for arch in ('arm64', 'x86_64'):
+            with self.subTest(arch=arch):
+                self.set_arch('Darwin', arch)
+                result = self.run_installer(False)
+                self.assertIn('Linux', result.stderr)
+                self.assertFalse(marker.exists())
+                self.assertFalse(self.installed().exists())
 
     def test_github_fallback_latest_and_pinned(self):
         self.env['GITCODE_BASE_URL'] = self.base + '/unavailable'
@@ -198,6 +212,11 @@ class InstallerTests(unittest.TestCase):
         subprocess.run(['sh', str(SCRIPTS / 'assemble-dist.sh'), '1.2.3', str(dist)], env=env, check=True, capture_output=True)
         manifest = json.loads((dist / 'latest.json').read_text())
         self.assertEqual(set(manifest['platforms']), set(TARGETS))
+        expected_archives = {
+            'gitcode-' + target + ('.zip' if 'windows' in target else '.tar.gz')
+            for target in TARGETS
+        }
+        self.assertEqual({entry.name for entry in (dist / 'v1.2.3').iterdir()}, expected_archives | {'SHA256SUMS'})
         for target, entry in manifest['platforms'].items():
             archive = dist / entry['url'].removeprefix(self.base + '/')
             self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), entry['sha256'])

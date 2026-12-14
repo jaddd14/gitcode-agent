@@ -154,6 +154,7 @@ async fn published_version(base: &str) -> Result<String, String> {
 /// network never delays the first frame. A missing cache schedules the first
 /// lookup, which surfaces on the next start.
 pub fn banner(home: &Path, installed: &'static str) -> Option<String> {
+    crate::update::release_target()?;
     let info = read(home);
     let stale = info.as_ref().is_none_or(|info| info.stale(now()));
     if stale {

@@ -96,7 +96,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -135,10 +135,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
@@ -268,8 +264,7 @@ jobs:
           dist = pathlib.Path('dist')
           tag = os.environ['GITHUB_REF_NAME']
           version = tag.removeprefix('v')
-          targets = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
-                     'x86_64-apple-darwin', 'aarch64-apple-darwin', 'x86_64-pc-windows-msvc')
+          targets = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-pc-windows-msvc')
           manifest = {'version': version, 'date': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'platforms': {}}
           base = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}"
           expected = {'install.sh', 'install.ps1'}

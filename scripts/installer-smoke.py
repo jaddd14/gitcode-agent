@@ -41,10 +41,12 @@ def main():
     windows = os.name == "nt"
     if windows:
         target = "x86_64-pc-windows-msvc"
-    else:
+    elif platform.system() == "Linux":
         machine = platform.machine().lower()
         arch = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}[machine]
-        target = arch + ("-apple-darwin" if platform.system() == "Darwin" else "-unknown-linux-gnu")
+        target = f"{arch}-unknown-linux-gnu"
+    else:
+        parser.error("GitCode installers support Linux and Windows only")
     with tempfile.TemporaryDirectory(prefix="gitcode-installer-smoke-") as temp:
         root = Path(temp)
         home = root / "home"

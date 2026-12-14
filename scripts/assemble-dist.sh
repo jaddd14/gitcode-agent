@@ -23,7 +23,7 @@ version = sys.argv[2].removeprefix('v')
 output = pathlib.Path(sys.argv[3]).absolute()
 api = os.environ.get('GITCODE_GITHUB_API_URL', 'https://api.github.com/repos/jaddd14/gitcode-agent/releases').rstrip('/')
 base = subprocess.check_output(['sh', str(scripts / 'render-installers.sh'), '--print-base'], text=True).strip()
-targets = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-apple-darwin', 'aarch64-apple-darwin', 'x86_64-pc-windows-msvc')
+targets = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-pc-windows-msvc')
 
 def valid_version(value):
     if not re.fullmatch(r'[0-9][0-9A-Za-z.+-]*', value):

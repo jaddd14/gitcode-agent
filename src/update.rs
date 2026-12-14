@@ -130,15 +130,19 @@ async fn fetch(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<
     Ok(bytes)
 }
 
-fn target() -> Result<&'static str, String> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
-        ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
-        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
-        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
-        ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
-        _ => Err("No update is available for this platform".into()),
+/// Return the archive target for a platform with an official release binary.
+pub(crate) fn target_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu"),
+        ("windows", "x86_64") => Some("x86_64-pc-windows-msvc"),
+        _ => None,
     }
+}
+
+/// Return the release target of this executable, if it has a published build.
+pub(crate) fn release_target() -> Option<&'static str> {
+    target_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 fn archive_name(target: &str) -> String {
@@ -432,8 +436,8 @@ pub async fn run() -> Result<(), String> {
     let pin = std::env::var("GITCODE_VERSION").ok();
     let pin = pin.as_deref().map(version).transpose()?;
     let base = std::env::var("GITCODE_BASE_URL").unwrap_or_else(|_| INSTALL_BASE_URL.into());
+    let target = release_target().ok_or("No update is available for this platform")?;
     let client = client()?;
-    let target = target()?;
     let mut candidate = resolve(&client, &base, pin, target).await?;
     if candidate.version == env!("CARGO_PKG_VERSION") {
         println!("gitcode {} is already installed.", candidate.version);
