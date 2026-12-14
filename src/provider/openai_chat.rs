@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 /// Encode a canonical request as streaming Chat Completions JSON.
 pub fn encode(request: &Request) -> Result<Value, String> {
-    let mut messages = vec![json!({"role":"system","content":request.system})];
+    let mut messages = vec![json!({"role":"system","content":request.system_with_model()})];
     for message in &request.messages {
         let role = match message.role {
             Role::System => "system",

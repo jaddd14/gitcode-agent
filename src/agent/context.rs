@@ -243,7 +243,7 @@ impl Compaction {
         }
         let projected = self.projection(messages)?;
         let estimated = estimate(&projected)?
-            .saturating_add((request.system.len() as u64).div_ceil(3))
+            .saturating_add((request.system_with_model().len() as u64).div_ceil(3))
             .saturating_add(
                 (serde_json::to_vec(&request.tools)
                     .map_err(|_| "cannot estimate tools")?
@@ -782,7 +782,7 @@ fn failed_summary(reason: &str, truncated: bool, off_template: bool) -> String {
 
 /// Estimate the complete model-facing input, excluding reserved output tokens.
 pub fn estimate_request_context(request: &Request) -> Result<u64, String> {
-    let system = (request.system.len() as u64).div_ceil(3);
+    let system = (request.system_with_model().len() as u64).div_ceil(3);
     let tools = (serde_json::to_vec(&request.tools)
         .map_err(|_| "cannot estimate tools")?
         .len() as u64)

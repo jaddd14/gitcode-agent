@@ -1090,7 +1090,11 @@ mod cache_policy_tests {
             "ephemeral"
         );
         let plain = super::super::anthropic::encode(&request, false).unwrap();
-        assert_eq!(plain["system"], serde_json::json!("operator prompt"));
+        assert_eq!(
+            plain["system"],
+            serde_json::json!(request.system_with_model())
+        );
+        assert_eq!(cached["system"][0]["text"], plain["system"]);
         assert!(plain["messages"][0]["content"][0]
             .get("cache_control")
             .is_none());

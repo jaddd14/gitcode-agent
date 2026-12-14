@@ -51,6 +51,13 @@ fn provider_preset_selects_protocol_and_credential() {
                 if bytes.len() >= end + 4 + size {
                     assert!(headers.starts_with("post /v1/responses "));
                     assert!(headers.contains("authorization: bearer fixture-openai-key"));
+                    let payload: serde_json::Value =
+                        serde_json::from_slice(&bytes[end + 4..end + 4 + size]).unwrap();
+                    assert_eq!(payload["model"], "fixture");
+                    assert!(payload["instructions"]
+                        .as_str()
+                        .unwrap()
+                        .contains("requested model ID = \"fixture\""));
                     break;
                 }
             }
