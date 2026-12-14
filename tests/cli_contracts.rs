@@ -12,6 +12,15 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+fn fixture_directory() -> tempfile::TempDir {
+    let root = std::env::temp_dir();
+    // Darwin may expose /private/var through /var. Use the actual directory
+    // both for the fixture HOME and for the workspace recorded in the ledger.
+    #[cfg(unix)]
+    let root = root.canonicalize().unwrap();
+    tempfile::tempdir_in(root).unwrap()
+}
+
 fn command(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gitcode"));
     command
@@ -30,8 +39,8 @@ fn command(home: &Path) -> Command {
 #[test]
 fn usage_command_filters_utc_periods_and_real_sessions() {
     const DAY: u64 = 86_400_000;
-    let home = tempfile::tempdir().unwrap();
-    let project = tempfile::tempdir().unwrap();
+    let home = fixture_directory();
+    let project = fixture_directory();
     let ledger = UsageLedger::open(home.path()).unwrap();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -162,8 +171,8 @@ fn mock_provider(
 
 #[test]
 fn stream_json_cli_accepts_all_input_aliases_and_follows_tool_lifecycle() {
-    let home = tempfile::tempdir().unwrap();
-    let project = tempfile::tempdir().unwrap();
+    let home = fixture_directory();
+    let project = fixture_directory();
     std::fs::write(project.path().join("example.txt"), "verified fixture\n").unwrap();
     let tool = concat!(
         "data: {\"type\":\"message_start\",\"message\":{}}\n\n",
@@ -247,8 +256,8 @@ fn stream_json_cli_accepts_all_input_aliases_and_follows_tool_lifecycle() {
 
 #[test]
 fn begun_headless_turn_failure_emits_terminal_json_and_nonzero_status() {
-    let home = tempfile::tempdir().unwrap();
-    let project = tempfile::tempdir().unwrap();
+    let home = fixture_directory();
+    let project = fixture_directory();
     for format in ["json", "stream-json"] {
         let (address, server) = mock_provider(vec![("400 Bad Request", "")]);
         let output = command(home.path())
