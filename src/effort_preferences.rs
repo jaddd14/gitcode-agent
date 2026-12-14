@@ -13,13 +13,13 @@ fn read(home: &Path) -> io::Result<BTreeMap<String, String>> {
     }
 }
 
-/// Return the saved level, or xhigh for a model without a preference.
+/// Return the saved level, or the provider default without a preference.
 /// The string `default` explicitly selects the provider's own default.
 pub fn get(home: &Path, model: &str) -> io::Result<String> {
     Ok(read(home)?
         .get(model)
         .cloned()
-        .unwrap_or_else(|| "xhigh".into()))
+        .unwrap_or_else(|| "default".into()))
 }
 
 /// Save a model's explicitly selected level without changing other models.
@@ -94,12 +94,12 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        assert_eq!(get(&home, "one").unwrap(), "xhigh");
+        assert_eq!(get(&home, "one").unwrap(), "default");
         set(&home, "one", "low").unwrap();
         set(&home, "two", "default").unwrap();
         assert_eq!(get(&home, "one").unwrap(), "low");
         assert_eq!(get(&home, "two").unwrap(), "default");
-        assert_eq!(get(&home, "three").unwrap(), "xhigh");
+        assert_eq!(get(&home, "three").unwrap(), "default");
         let mut client = crate::provider::transport::Client::new(
             "http://localhost:9",
             None,
@@ -112,7 +112,7 @@ mod tests {
         apply(&mut client, &home, "two").unwrap();
         assert_eq!(client.effort(), None);
         apply(&mut client, &home, "three").unwrap();
-        assert_eq!(client.effort(), Some("xhigh"));
+        assert_eq!(client.effort(), None);
         std::fs::remove_dir_all(home).unwrap();
     }
 }

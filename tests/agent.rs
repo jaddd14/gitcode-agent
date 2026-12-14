@@ -116,12 +116,14 @@ async fn scripted_read_then_answer_retains_tool_result() {
         }
     }
     assert_eq!(boundaries, ["tool_use", "end_turn"]);
+    // The full validated parallel batch is visible before local work begins.
+    // Completion is still published in tool-call order for a stable transcript.
     assert_eq!(
         tool_events,
         [
             "start:read_1",
-            "finish:read_1",
             "start:grep_1",
+            "finish:read_1",
             "finish:grep_1"
         ]
     );
@@ -214,7 +216,7 @@ async fn interrupted_turn_keeps_request_completed_tools_and_marks_running_tool()
         matches!(&results[0], Content::ToolResult { content, is_error: false, .. } if content.contains("important discovery"))
     );
     assert!(
-        matches!(&results[1], Content::ToolResult { content, is_error: true, .. } if content.contains("Прервано во время"))
+        matches!(&results[1], Content::ToolResult { content, is_error: true, .. } if content.contains("Interrupted during execution"))
     );
     let store = gitcode::session::store::SessionStore::open(&root, &root).unwrap();
     let session = store.create("interrupted", None).unwrap();
@@ -278,7 +280,7 @@ fn interruption_during_generation_retains_the_partial_answer_and_request() {
         matches!(&recovered[0].content[0], Content::Text { text } if text == "исследуй проект")
     );
     assert!(
-        matches!(&recovered[1].content[0], Content::Text { text } if text.contains("Уже изучил") && text.contains("прерван"))
+        matches!(&recovered[1].content[0], Content::Text { text } if text.contains("Уже изучил") && text.contains("interrupted"))
     );
 }
 

@@ -122,6 +122,13 @@ pub enum HeadlessEvent {
         /// Whether the turn ended in error.
         is_error: bool,
     },
+    /// A begun headless turn failed; partial usage is not reported as zero.
+    Error {
+        /// Redacted diagnostic describing the failure.
+        error: String,
+        /// Wall-clock duration in milliseconds before failure.
+        duration_ms: u64,
+    },
 }
 
 impl HeadlessEvent {
@@ -141,14 +148,18 @@ pub fn parse_stream_json_input(raw: &str) -> Result<Vec<String>, String> {
         }
         let val: Value =
             serde_json::from_str(trimmed).map_err(|_| "invalid stream-json input line")?;
-        if let Some(text) = val["content"]
+        if let Some(text) = val["text"]
             .as_str()
+            .or_else(|| val["content"].as_str())
             .or_else(|| val["prompt"].as_str())
             .or_else(|| val["message"]["content"].as_str())
         {
             prompts.push(text.to_owned());
         } else {
-            return Err("stream-json input line missing `content` or `prompt` string".into());
+            return Err(
+                "stream-json input requires a string text, content, prompt, or message.content"
+                    .into(),
+            );
         }
     }
     Ok(prompts)
@@ -160,7 +171,7 @@ pub fn generate_completions(shell: &str) -> Result<String, String> {
         "bash" => Ok(concat!(
             "_gitcode() {\n",
             "  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n",
-            "  local opts=\"--help --version -p --prompt --model --base-url --protocol --max-turns --dangerously-skip-permissions --output-format --input-format exec doctor completions usage mcp\"\n",
+            "  local opts=\"--help --version -p --print --model --base-url --protocol --max-turns --dangerously-skip-permissions --output-format --input-format exec doctor completions usage mcp update\"\n",
             "  COMPREPLY=( $(compgen -W \"${opts}\" -- \"${cur}\") )\n",
             "}\n",
             "complete -F _gitcode gitcode\n"
@@ -172,10 +183,10 @@ pub fn generate_completions(shell: &str) -> Result<String, String> {
             "  _arguments \\\n",
             "    '--help[Show help]' \\\n",
             "    '--version[Show version]' \\\n",
-            "    '-p[Print mode prompt]:prompt:' \\\n",
+            "    '(-p --print)'{-p,--print}'[Print mode prompt]:prompt:' \\\n",
             "    '--model[Model identifier]:model:' \\\n",
             "    '--output-format[Output format]:format:(text json stream-json)' \\\n",
-            "    '1:subcommand:(exec doctor completions usage mcp)'\n",
+            "    '1:subcommand:(exec doctor completions usage mcp update)'\n",
             "}\n",
             "_gitcode \"$@\"\n"
         )
@@ -183,10 +194,10 @@ pub fn generate_completions(shell: &str) -> Result<String, String> {
         "fish" => Ok(concat!(
             "complete -c gitcode -l help -d 'Show help'\n",
             "complete -c gitcode -l version -d 'Show version'\n",
-            "complete -c gitcode -s p -l prompt -d 'Run single prompt in print mode'\n",
+            "complete -c gitcode -s p -l print -d 'Run single prompt in print mode'\n",
             "complete -c gitcode -l model -d 'Model identifier'\n",
             "complete -c gitcode -l output-format -a 'text json stream-json' -d 'Output format'\n",
-            "complete -c gitcode -n '__fish_use_subcommand' -a 'exec doctor completions usage mcp'\n"
+            "complete -c gitcode -n '__fish_use_subcommand' -a 'exec doctor completions usage mcp update'\n"
         )
         .to_owned()),
         other => Err(format!("unsupported shell `{other}` (expected bash, zsh, or fish)")),
@@ -215,6 +226,20 @@ pub struct DoctorReport {
 
 /// Run diagnostic checks on git availability, workspace directory, config, and API key presence.
 pub fn run_doctor(workspace: &Path, config_valid: bool, has_api_key: bool) -> DoctorReport {
+    let source = if has_api_key {
+        crate::credentials::Source::Environment
+    } else {
+        crate::credentials::Source::Missing
+    };
+    run_doctor_with_source(workspace, config_valid, source)
+}
+
+/// Diagnose the environment and active profile's credential source without calling its API.
+pub fn run_doctor_with_source(
+    workspace: &Path,
+    config_valid: bool,
+    credential_source: crate::credentials::Source,
+) -> DoctorReport {
     let env = std::env::vars().collect::<std::collections::BTreeMap<_, _>>();
     let selection = if let Some(home) = crate::platform::home_dir_from(&env) {
         crate::config::load(&home, workspace, &env, &crate::config::Overrides::new())
@@ -296,12 +321,8 @@ pub fn run_doctor(workspace: &Path, config_valid: bool, has_api_key: bool) -> Do
         },
         DoctorCheck {
             name: "credentials".into(),
-            ok: has_api_key,
-            detail: if has_api_key {
-                "API credential present (redacted)".into()
-            } else {
-                "no API credential configured in environment or credential store".into()
-            },
+            ok: credential_source.ready(),
+            detail: credential_source.description().into(),
         },
     ];
     #[cfg(windows)]

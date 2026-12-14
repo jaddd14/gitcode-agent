@@ -328,3 +328,51 @@ async fn additional_directories_are_optional_not_access_boundaries() {
     assert_eq!(std::fs::read_to_string(target).unwrap(), "after");
     std::fs::remove_dir_all(base).unwrap();
 }
+
+#[tokio::test]
+async fn searches_report_omitted_matches_and_long_lines() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = Engine::new(root.path(), Mode::Default).unwrap();
+    std::fs::create_dir(root.path().join("src")).unwrap();
+    for file in ["a.txt", "b.txt"] {
+        std::fs::write(
+            root.path().join("src").join(file),
+            format!("needle {}\n", "x".repeat(2200)),
+        )
+        .unwrap();
+    }
+    let mut tools = Tools::new(engine);
+    let glob = tools
+        .execute(
+            "Glob",
+            &json!({"pattern":"*.txt","head_limit":1,"path":"src"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(glob.lines().count(), 2, "{glob}");
+    assert!(
+        glob.ends_with("[more matches omitted at 1; narrow the search]"),
+        "{glob}"
+    );
+    let grep = tools
+        .execute(
+            "Grep",
+            &json!({"pattern":"needle","head_limit":1,"path":"src"}),
+        )
+        .await
+        .unwrap();
+    assert!(grep.contains("[line truncated]"), "{grep}");
+    assert!(
+        grep.ends_with("[more matches omitted at 1; narrow the search]"),
+        "{grep}"
+    );
+
+    let exact = tools
+        .execute(
+            "Grep",
+            &json!({"pattern":"needle","head_limit":2,"path":"src"}),
+        )
+        .await
+        .unwrap();
+    assert!(!exact.contains("more matches"), "{exact}");
+}

@@ -23,6 +23,8 @@ pub mod statusbar;
 pub mod term;
 pub mod theme_picker;
 pub mod tool_card;
+mod tool_timeline;
+mod transcript;
 mod update_picker;
 pub mod usage_panel;
 mod viewport;

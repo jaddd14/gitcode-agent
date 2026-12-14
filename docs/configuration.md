@@ -1,6 +1,6 @@
 # Configuration
 
-An interactively selected model is remembered for its provider across launches and new sessions. It takes precedence over configuration files; `GITCODE_MODEL` and `--model` take precedence over the saved selection.
+An interactively selected model is remembered for its provider across launches and new sessions. Model precedence is `--model`, `GITCODE_MODEL`, saved selection, `provider.model`, then the top-level `model`. Switching providers loads the target profile's selected model and output limit.
 
 Layers: defaults, `~/.gitcode/config.toml`, `.gitcode/config.toml`, `.gitcode/config.local.toml`, environment, applicable CLI overrides. Unknown keys are rejected.
 
@@ -14,11 +14,13 @@ GitCode estimates the conversation size and asks the selected model to summarize
 
 `mouse_scroll_speed` (default `3`, range `1..=50`) sets how many conversation rows each mouse-wheel notch scrolls. `scroll_animation` defaults to `false` for immediate scrolling; set it to `true` for animated wheel scrolling.
 
-Saved provider profiles created via `/provider` are stored under `[[providers]]` in `~/.gitcode/config.toml`; credentials themselves stay in `~/.gitcode/credentials/`.
+The default palette is Rose. Choose **Чёрная** (Black) in `/theme` or set `preset = "black"` under `[theme]` in your user configuration for a neutral black palette. `white = "soft"` softens the text. Plain and `NO_COLOR` modes leave terminal colors alone.
+
+Saved provider profiles created via `/provider` are stored under `[[providers]]` in `~/.gitcode/config.toml`; credentials themselves stay in `~/.gitcode/credentials/`. Optional `auth` selects `api-key` or `bearer` independently of the protocol. Chat Completions relays can set `chat_quirks = { max_completion_tokens = true, omit_stream_options = true }` in their profile when required.
 
 The token-sized recent tail and checkpoint handoff were informed by [OpenCode 2.2.6's context management](https://github.com/anomalyco/opencode/blob/v2.2.6/packages/core/src/session/compaction.ts). GitCode uses its own implementation and does not yet implement all of OpenCode's provider-native, background and overflow-recovery mechanisms.
 
 
-`provider.timeout_seconds` bounds each request attempt, not the whole retry loop, so a slow generation is retried instead of failing the turn. `provider.max_tokens` defaults to 32,000 and caps generated tokens per request. Keep it high for models that write long answers: a low value truncates the reply, and GitCode then asks the model to continue from the cut-off point (up to three times) rather than failing the turn.
+`provider.timeout_seconds` bounds connection, response and body together per request attempt, not the whole retry loop, so a slow generation is retried instead of failing the turn. `provider.max_tokens` defaults to 32,000 and caps generated tokens per request. Keep it high for models that write long answers: a low value truncates the reply, and GitCode then asks the model to continue from the cut-off point (up to three times) rather than failing the turn.
 
-`provider.prompt_cache` defaults to `true`. For the official Anthropic HTTPS endpoint, GitCode requests automatic ephemeral prompt caching; for the official OpenAI Responses endpoint, it sends a random per-client cache routing key. Other endpoints are not modified. Set `prompt_cache = false` in `[provider]` to disable these hints. Providers decide cache eligibility and retention; caching is not guaranteed and cache writes can affect charges. Usage displays provider-reported cached tokens separately.
+`provider.prompt_cache` defaults to `true`. For Anthropic Messages, GitCode marks eligible content blocks for ephemeral caching; for the official OpenAI Responses endpoint, it sends a random per-client cache routing key. Signed thinking blocks are not marked. Set `prompt_cache = false` in `[provider]` to disable these hints. Providers decide cache eligibility and retention; caching is not guaranteed and cache writes can affect charges. Usage displays provider-reported cached tokens separately.

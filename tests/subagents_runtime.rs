@@ -314,7 +314,7 @@ async fn steering_reaches_parent_while_subagent_is_running() {
                 } else if messages.contains("USER_STEERING") {
                     steering_seen_tx.send(()).await.unwrap();
                     text_reply("steering received while child runs")
-                } else if messages.contains("запущен в фоне") {
+                } else if messages.contains("started in the background") {
                     parent_wait_tx.send(()).await.unwrap();
                     text_reply("waiting for child")
                 } else {
@@ -480,5 +480,122 @@ async fn parallel_reads_preserve_result_order_and_edit_guards() {
         std::fs::read_to_string(root.path().join("b.txt")).unwrap(),
         "changed too"
     );
+    server.await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delegated_shell_waits_for_actual_command_result() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for step in 0..4 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 8192];
+            let body = loop {
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0);
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    let length = String::from_utf8_lossy(&request[..end])
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap();
+                    if request.len() >= end + 4 + length {
+                        break serde_json::from_slice::<serde_json::Value>(
+                            &request[end + 4..end + 4 + length],
+                        )
+                        .unwrap();
+                    }
+                }
+            };
+            let response = match step {
+                0 => tool_reply(&[(
+                    "delegate",
+                    "Agent",
+                    serde_json::json!({"subagent_type":"general-purpose","description":"Run a check","prompt":"Perform the local command fixture"}),
+                )]),
+                1 => {
+                    let schema = body["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|tool| tool["name"] == "Bash")
+                        .unwrap();
+                    assert!(schema["input_schema"]["properties"]["run_in_background"].is_null());
+                    // Emulate stale producer arguments to ensure the runtime itself
+                    // waits, rather than relying on the schema to suppress yielding.
+                    tool_reply(&[(
+                        "child-command",
+                        "Bash",
+                        serde_json::json!({
+                            "command":"sleep 0.6; printf delegated-result",
+                            "yield_time_ms": 250,
+                            "run_in_background": true,
+                        }),
+                    )])
+                }
+                2 => {
+                    let result = &body["messages"][2]["content"][0];
+                    assert_eq!(result["tool_use_id"], "child-command");
+                    assert_eq!(result["content"], "delegated-result");
+                    assert_ne!(result["is_error"], true);
+                    text_reply("child verified the command")
+                }
+                _ => text_reply("parent received verified result"),
+            };
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                        response.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let client = Client::new(
+        &format!("http://{address}"),
+        None,
+        false,
+        Duration::from_secs(8),
+    )
+    .unwrap();
+    let mut agent = Agent {
+        client,
+        tools: Tools::new(Engine::new(root.path(), Mode::Bypass).unwrap()),
+        model: "fixture".into(),
+        system: BASE_PROMPT.into(),
+        max_turns: 4,
+        max_tokens: 128,
+        compaction: gitcode::agent::context::Compaction::new(200_000, 0.9),
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        agent.run(
+            vec![Message::text(Role::User, "Check the local fixture")],
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(outcome
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .any(|block| {
+            matches!(block, Content::ToolResult { tool_use_id, content, is_error: false }
+            if tool_use_id == "delegate" && content == "child verified the command")
+        }));
+    assert_eq!(outcome.text, "parent received verified result");
     server.await.unwrap();
 }

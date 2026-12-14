@@ -5,6 +5,9 @@
 //! Managed paths reject symlinks. The caller must keep storage ancestors trusted: portable
 //! std filesystem APIs cannot prevent a hostile process from replacing ancestor directories.
 
+#[path = "title.rs"]
+mod title;
+
 use crate::provider::canonical::Message;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -21,6 +24,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const MAX_SESSION_BYTES: u64 = 128 * 1024 * 1024;
 /// Current JSONL record schema.
 pub const SCHEMA_VERSION: u32 = 1;
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Session metadata, stored as a complete snapshot on every metadata update.
@@ -52,6 +59,9 @@ pub struct Session {
     pub messages: Vec<Message>,
     /// Number of ignored bytes following the last newline.
     pub interrupted_bytes: u64,
+    auto_title_pending: bool,
+    title_refine_index: Option<usize>,
+    title_claimed: bool,
 }
 
 /// Bounded session index entry.
@@ -65,6 +75,26 @@ pub struct SessionSummary {
     pub message_count: usize,
     /// Ignored trailing byte count.
     pub interrupted_bytes: u64,
+}
+
+/// Project sessions that can be opened, plus a count of logs excluded by validation.
+#[derive(Debug, Default)]
+pub struct SessionListing {
+    /// Recoverable chats, newest first.
+    pub sessions: Vec<SessionSummary>,
+    /// Logs with invalid, unsupported, or oversized content. No files are modified.
+    pub skipped_invalid: usize,
+}
+
+impl SessionListing {
+    /// A terse notice for the picker and CLI. Never include a journal's contents.
+    pub fn warning(&self) -> Option<String> {
+        match self.skipped_invalid {
+            0 => None,
+            1 => Some("Skipped 1 invalid chat log".into()),
+            n => Some(format!("Skipped {n} invalid chat logs")),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -81,13 +111,19 @@ enum Body {
         id: String,
         project: PathBuf,
         metadata: Metadata,
+        #[serde(default, skip_serializing_if = "is_false")]
+        auto_title_pending: bool,
     },
     Message {
         message: Message,
         updated_at_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_title: Option<String>,
     },
     Metadata {
         metadata: Metadata,
+        #[serde(default, skip_serializing_if = "is_false")]
+        title_claimed: bool,
     },
 }
 
@@ -125,7 +161,12 @@ impl SessionStore {
 
     /// Create a session without overwriting any existing session.
     pub fn create(&self, title: impl Into<String>, branch: Option<String>) -> io::Result<Session> {
-        self.create_with_messages(title.into(), branch, None, &[])
+        self.create_with_messages(title.into(), branch, None, &[], false)
+    }
+
+    /// Create a new conversational session eligible for one automatic title.
+    pub fn create_auto(&self, branch: Option<String>) -> io::Result<Session> {
+        self.create_with_messages("New chat".into(), branch, None, &[], true)
     }
 
     /// Create a session and retain its original journal in a private companion file.
@@ -136,7 +177,7 @@ impl SessionStore {
         messages: &[Message],
         original: &[u8],
     ) -> io::Result<Session> {
-        let session = self.create_with_messages(title.into(), None, None, messages)?;
+        let session = self.create_with_messages(title.into(), None, None, messages, false)?;
         let source_path = self.directory.join(format!("{}.source", session.id));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -204,8 +245,7 @@ impl SessionStore {
 
     /// Load the optional compacted-context checkpoint for an existing session.
     pub fn load_compaction(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
-        let session = self.open_file(id)?;
-        session.lock_shared()?;
+        let _session = self.open_shared(id)?;
         let path = self.path(id)?.with_extension("compaction");
         reject_symlinks(&path)?;
         let mut options = OpenOptions::new();
@@ -246,21 +286,13 @@ impl SessionStore {
 
     /// Recover complete records. A newline-free or corrupt header is not fabricated.
     pub fn resume(&self, id: &str) -> io::Result<Session> {
-        let mut file = self.open_file(id)?;
-        file.lock_shared()?;
+        let mut file = self.open_shared(id)?;
         self.read_session(id, &mut file).map(|(session, _)| session)
     }
 
     /// Append one canonical message and sync it before returning.
     pub fn append(&self, id: &str, message: &Message) -> io::Result<()> {
-        let mut file = self.open_file(id)?;
-        file.lock()?;
-        let (session, committed) = self.read_session(id, &mut file)?;
-        let bytes = encode(Body::Message {
-            message: message.clone(),
-            updated_at_ms: now_ms()?.max(session.metadata.updated_at_ms),
-        })?;
-        append_bytes(&mut file, committed, &bytes)
+        self.append_many(id, std::slice::from_ref(message))
     }
 
     /// Append several canonical messages in one durable write.
@@ -274,11 +306,15 @@ impl SessionStore {
         let (session, committed) = self.read_session(id, &mut file)?;
         let mut bytes = Vec::new();
         let mut updated_at_ms = session.metadata.updated_at_ms;
+        let mut title_pending = session.auto_title_pending;
         for message in messages {
+            let auto_title = title_pending.then(|| title::derive(message)).flatten();
+            title_pending &= auto_title.is_none();
             updated_at_ms = now_ms()?.max(updated_at_ms);
             bytes.extend(encode(Body::Message {
                 message: message.clone(),
                 updated_at_ms,
+                auto_title,
             })?);
         }
         append_bytes(&mut file, committed, &bytes)
@@ -298,70 +334,119 @@ impl SessionStore {
         metadata.title = title.into();
         metadata.branch = branch;
         metadata.updated_at_ms = now_ms()?.max(metadata.updated_at_ms);
-        append_bytes(&mut file, committed, &encode(Body::Metadata { metadata })?)
+        append_bytes(
+            &mut file,
+            committed,
+            &encode(Body::Metadata {
+                metadata,
+                title_claimed: false,
+            })?,
+        )
     }
 
-    /// List this project's sessions, newest metadata time first, then identifier.
-    /// Any invalid session fails the operation rather than silently disappearing.
+    pub(crate) fn claim_title_refinement(&self, id: &str, user_index: usize) -> io::Result<bool> {
+        let mut file = self.open_file(id)?;
+        file.lock()?;
+        let (session, committed) = self.read_session(id, &mut file)?;
+        if session.title_refine_index != Some(user_index) || session.title_claimed {
+            return Ok(false);
+        }
+        let metadata = session.metadata;
+        append_bytes(
+            &mut file,
+            committed,
+            &encode(Body::Metadata {
+                metadata,
+                title_claimed: true,
+            })?,
+        )?;
+        Ok(true)
+    }
+
+    pub(crate) fn finish_title_refinement(&self, id: &str, title: String) -> io::Result<()> {
+        if !title::valid(&title) {
+            return Ok(());
+        }
+        let mut file = self.open_file(id)?;
+        file.lock()?;
+        let (session, committed) = self.read_session(id, &mut file)?;
+        if !session.title_claimed {
+            return Ok(());
+        }
+        let mut metadata = session.metadata;
+        metadata.title = title;
+        append_bytes(
+            &mut file,
+            committed,
+            &encode(Body::Metadata {
+                metadata,
+                title_claimed: false,
+            })?,
+        )
+    }
+
+    /// List valid sessions, including empty ones, newest first.
+    /// If every log is invalid, report an error rather than an empty project.
     pub fn list(&self) -> io::Result<Vec<SessionSummary>> {
+        Ok(self.scan(false)?.sessions)
+    }
+
+    /// List recoverable conversations, excluding sessions with no messages.
+    pub fn list_nonempty(&self) -> io::Result<Vec<SessionSummary>> {
+        Ok(self.resumable()?.sessions)
+    }
+
+    /// Find nonempty conversations and report how many invalid logs were skipped.
+    pub fn resumable(&self) -> io::Result<SessionListing> {
+        self.scan(true)
+    }
+
+    fn scan(&self, nonempty_only: bool) -> io::Result<SessionListing> {
         self.check_directory()?;
-        let mut result = Vec::new();
+        let mut result = SessionListing::default();
         for entry in fs::read_dir(&self.directory)? {
-            let entry = entry?;
-            if entry.path().extension().is_none_or(|ext| ext != "jsonl") {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "jsonl") {
                 continue;
             }
-            let path = entry.path();
             let id = path
                 .file_stem()
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| invalid("non-UTF-8 session identifier"))?;
-            let mut session = self.resume(id)?;
-            if matches!(
-                session.metadata.title.as_str(),
-                "gitcode session" | "New conversation"
-            ) {
-                if let Some(title) = session
-                    .messages
-                    .iter()
-                    .find(|message| message.role == crate::provider::canonical::Role::User)
-                    .and_then(|message| {
-                        message.content.iter().find_map(|content| match content {
-                            crate::provider::canonical::Content::Text { text }
-                                if !text.trim().is_empty() =>
-                            {
-                                Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
-                            }
-                            _ => None,
-                        })
-                    })
-                {
-                    session.metadata.title = title.chars().take(100).collect();
+            // Path, permission, and link checks also use InvalidData. Do not mask
+            // those failures: only isolate bad journal contents after locking.
+            let mut file = self.open_shared(id)?;
+            let session = match self.read_session(id, &mut file) {
+                Ok((session, _)) => session,
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    result.skipped_invalid += 1;
+                    continue;
                 }
+                Err(error) => return Err(error),
+            };
+            if nonempty_only && session.messages.is_empty() {
+                continue;
             }
-            result.push(SessionSummary {
+            result.sessions.push(SessionSummary {
                 id: session.id,
                 metadata: session.metadata,
                 message_count: session.messages.len(),
                 interrupted_bytes: session.interrupted_bytes,
             });
         }
-        result.sort_by(|a, b| {
+        if result.sessions.is_empty() && result.skipped_invalid > 0 {
+            return Err(invalid(format!(
+                "No recoverable chats. Invalid chat logs: {}. Files left unchanged.",
+                result.skipped_invalid
+            )));
+        }
+        result.sessions.sort_by(|a, b| {
             b.metadata
                 .updated_at_ms
                 .cmp(&a.metadata.updated_at_ms)
                 .then(a.id.cmp(&b.id))
         });
         Ok(result)
-    }
-
-    /// List recoverable conversations, excluding sessions with no messages.
-    pub fn list_nonempty(&self) -> io::Result<Vec<SessionSummary>> {
-        Ok(self
-            .list()?
-            .into_iter()
-            .filter(|session| session.message_count > 0)
-            .collect())
     }
 
     /// Fork exactly the first `message_count` committed messages into a new session.
@@ -381,6 +466,7 @@ impl SessionStore {
             source.metadata.branch,
             Some(id.to_owned()),
             &source.messages[..message_count],
+            false,
         )
     }
 
@@ -399,6 +485,12 @@ impl SessionStore {
             return Err(invalid("invalid session identifier"));
         }
         Ok(self.directory.join(format!("{id}.jsonl")))
+    }
+
+    fn open_shared(&self, id: &str) -> io::Result<File> {
+        let file = self.open_file(id)?;
+        file.lock_shared()?;
+        Ok(file)
     }
 
     fn open_file(&self, id: &str) -> io::Result<File> {
@@ -420,6 +512,7 @@ impl SessionStore {
         branch: Option<String>,
         forked_from: Option<String>,
         messages: &[Message],
+        auto_title_pending: bool,
     ) -> io::Result<Session> {
         self.check_directory()?;
         let time = now_ms()?;
@@ -441,11 +534,13 @@ impl SessionStore {
                 id: id.clone(),
                 project: self.project.clone(),
                 metadata: metadata.clone(),
+                auto_title_pending,
             })?;
             for message in messages {
                 let record = encode(Body::Message {
                     message: message.clone(),
                     updated_at_ms: time,
+                    auto_title: None,
                 })?;
                 if (bytes.len() as u64).saturating_add(record.len() as u64) > MAX_SESSION_BYTES {
                     return Err(invalid("session exceeds byte limit"));
@@ -476,6 +571,9 @@ impl SessionStore {
                 metadata,
                 messages: messages.to_vec(),
                 interrupted_bytes: 0,
+                auto_title_pending,
+                title_refine_index: None,
+                title_claimed: false,
             });
         }
         Err(io::Error::new(
@@ -499,12 +597,17 @@ impl SessionStore {
             .rposition(|b| *b == b'\n')
             .map_or(0, |index| index + 1);
         let mut session: Option<Session> = None;
-        for line in bytes[..committed.saturating_sub(1)]
+        for (index, line) in bytes[..committed.saturating_sub(1)]
             .split(|b| *b == b'\n')
             .filter(|_| committed != 0)
+            .enumerate()
         {
-            let record: Record =
-                serde_json::from_slice(line).map_err(|error| invalid(error.to_string()))?;
+            let record: Record = serde_json::from_slice(line).map_err(|_| {
+                invalid(format!(
+                    "invalid record in session {id} at line {}",
+                    index + 1
+                ))
+            })?;
             if record.schema_version != SCHEMA_VERSION {
                 return Err(invalid("unsupported session schema"));
             }
@@ -514,6 +617,7 @@ impl SessionStore {
                         id: stored_id,
                         project,
                         metadata,
+                        auto_title_pending,
                     },
                     None,
                 ) if stored_id == id && project == self.project => {
@@ -524,22 +628,46 @@ impl SessionStore {
                         metadata,
                         messages: Vec::new(),
                         interrupted_bytes: (bytes.len() - committed) as u64,
+                        auto_title_pending,
+                        title_refine_index: None,
+                        title_claimed: false,
                     });
                 }
                 (
                     Body::Message {
                         message,
                         updated_at_ms,
+                        auto_title,
                     },
                     Some(session),
                 ) => {
                     if updated_at_ms < session.metadata.updated_at_ms {
                         return Err(invalid("nonmonotonic message time"));
                     }
+                    if let Some(title) = auto_title {
+                        if !session.auto_title_pending
+                            || message.role != crate::provider::canonical::Role::User
+                            || !title::valid(&title)
+                        {
+                            return Err(invalid("invalid automatic title transition"));
+                        }
+                        if title.contains("Project work") || title.contains("Работа над проектом")
+                        {
+                            session.title_refine_index = Some(session.messages.len());
+                        }
+                        session.metadata.title = title;
+                        session.auto_title_pending = false;
+                    }
                     session.metadata.updated_at_ms = updated_at_ms;
                     session.messages.push(message);
                 }
-                (Body::Metadata { metadata }, Some(session)) => {
+                (
+                    Body::Metadata {
+                        metadata,
+                        title_claimed,
+                    },
+                    Some(session),
+                ) => {
                     validate_metadata(&metadata)?;
                     if metadata.created_at_ms != session.metadata.created_at_ms
                         || metadata.forked_from != session.metadata.forked_from
@@ -547,6 +675,16 @@ impl SessionStore {
                     {
                         return Err(invalid("invalid metadata transition"));
                     }
+                    if title_claimed
+                        && (session.title_refine_index.is_none()
+                            || session.title_claimed
+                            || session.metadata.title != metadata.title)
+                    {
+                        return Err(invalid("invalid title claim"));
+                    }
+                    session.auto_title_pending = false;
+                    session.title_refine_index = None;
+                    session.title_claimed = title_claimed;
                     session.metadata = metadata;
                 }
                 _ => return Err(invalid("missing, duplicate, or mismatched session header")),

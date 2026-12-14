@@ -71,14 +71,14 @@ pub fn read(path: &Path) -> io::Result<Conversation> {
     use std::io::Read;
     let mut file = fs::File::open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(invalid("Ожидался файл сессии JSONL"));
+        return Err(invalid("Expected a JSONL session file"));
     }
     let mut bytes = Vec::new();
     file.by_ref()
         .take(MAX_SOURCE_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_SOURCE_BYTES {
-        return Err(invalid("Файл сессии слишком большой (максимум 128 МиБ)"));
+        return Err(invalid("The session file is too large (maximum 128 MiB)"));
     }
     let mut source = None;
     let mut source_id = None;
@@ -91,7 +91,7 @@ pub fn read(path: &Path) -> io::Result<Conversation> {
         .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
     {
         let record: Value =
-            serde_json::from_slice(line).map_err(|_| invalid("Повреждённый JSONL файл"))?;
+            serde_json::from_slice(line).map_err(|_| invalid("Invalid JSONL session file"))?;
         let kind = record.get("type").and_then(Value::as_str).unwrap_or("");
         if source_id.is_none() {
             source_id = record
@@ -244,10 +244,10 @@ pub fn read(path: &Path) -> io::Result<Conversation> {
             }
         }
     }
-    let source =
-        source.ok_or_else(|| invalid("Не удалось определить формат Claude Code или Codex"))?;
+    let source = source
+        .ok_or_else(|| invalid("Could not identify the Claude Code or Codex session format"))?;
     if messages.is_empty() {
-        return Err(invalid("В файле нет текстовых сообщений"));
+        return Err(invalid("The file contains no text messages"));
     }
     let title_is_custom = custom_title.is_some();
     Ok(Conversation {
@@ -302,7 +302,7 @@ fn add_claude_attachment(messages: &mut Vec<Message>, attachment: &Value) {
                 .pointer("/content/file/content")
                 .and_then(Value::as_str)
             {
-                entries.push(format!("[Файл из Claude Code: {filename}]\n{text}"));
+                entries.push(format!("[File from Claude Code: {filename}]\n{text}"));
             }
         }
         "edited_text_file" => {
@@ -312,7 +312,7 @@ fn add_claude_attachment(messages: &mut Vec<Message>, attachment: &Value) {
                 .unwrap_or("");
             if let Some(text) = attachment.get("snippet").and_then(Value::as_str) {
                 entries.push(format!(
-                    "[Изменённый файл из Claude Code: {filename}]\n{text}"
+                    "[Edited file from Claude Code: {filename}]\n{text}"
                 ));
             }
         }
@@ -322,7 +322,7 @@ fn add_claude_attachment(messages: &mut Vec<Message>, attachment: &Value) {
                     if let Some(text) = file.get("content").and_then(Value::as_str) {
                         let path = file.get("path").and_then(Value::as_str).unwrap_or("");
                         entries.push(format!(
-                            "[Инструкции проекта из Claude Code: {path}]\n{text}"
+                            "[Project instructions from Claude Code: {path}]\n{text}"
                         ));
                     }
                 }
@@ -417,13 +417,15 @@ fn collect_content(content: &mut Vec<Content>, value: &Value) {
                     })
                 {
                     content.push(Content::Text {
-                        text: format!("[Текст документа] {text}"),
+                        text: format!("[Document text] {text}"),
                     });
                 } else if let Some(attachment) = inline_attachment(block) {
                     content.push(attachment);
                 } else {
                     content.push(Content::Text {
-                        text: format!("[Вложение {kind} доступно только в исходном журнале]"),
+                        text: format!(
+                            "[Attachment {kind} is available only in the original transcript]"
+                        ),
                     });
                 }
             }
@@ -481,7 +483,7 @@ fn fallback_title(conversation: &Conversation) -> String {
             Content::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
             _ => None,
         })
-        .unwrap_or("Без названия")
+        .unwrap_or("Untitled")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -748,7 +750,7 @@ pub fn import_all(home: &Path, store: &SessionStore, source: Source) -> io::Resu
             };
             visited += 1;
             if visited > 50_000 {
-                return Err(invalid("Слишком много файлов при поиске сессий"));
+                return Err(invalid("Too many files to scan for sessions"));
             }
             let ty = match entry.file_type() {
                 Ok(ty) => ty,

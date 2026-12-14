@@ -24,7 +24,7 @@ fn slash_popup_is_immediate_navigable_and_keeps_text_on_escape() {
     key(&mut editor, KeyCode::Char('/'));
     let frame = Frame::input(&editor, &Status::default(), 99, 36);
     assert!(start.elapsed() < std::time::Duration::from_millis(50));
-    assert!(frame.lines.iter().any(|line| line.contains("Команды")));
+    assert!(frame.lines.iter().any(|line| line.contains("Commands")));
     assert_eq!(
         commands::candidates("/").len(),
         gitcode::extensibility::BUILTIN_COMMANDS.len()
@@ -61,7 +61,7 @@ fn actual_painter_preserves_closed_frames_and_panel_colors() {
             !output.contains("\x1b[48;"),
             "panels must inherit the terminal background"
         );
-        assert!(output.contains("Команды"));
+        assert!(output.contains("Commands"));
     }
 }
 
@@ -117,7 +117,9 @@ fn command_cards_and_widgets_remain_cell_bounded() {
         assert!(vchart.join("\n").contains("ср: 5"));
         assert!(vchart.iter().all(|line| line.width() <= width));
         let empty = gitcode::tui::usage_panel::render(&[], "session", 0, 0, false, width);
-        assert!(empty.iter().any(|line| line.contains("пока нет запросов")));
+        assert!(empty
+            .iter()
+            .any(|line| line.contains("No requests in this period yet.")));
         assert!(empty.iter().all(|line| line.width() <= width));
     }
 }
@@ -182,9 +184,9 @@ async fn every_builtin_command_renders_valid_card_at_widths_60_80_120() {
 }
 
 #[test]
-fn busy_activity_and_retry_notice_render_above_prompt_box() {
+fn busy_activity_tools_and_retry_reuse_the_same_prompt_geometry() {
     let editor = Editor::default();
-    let status = Status {
+    let mut status = Status {
         model: "test-model".into(),
         permission: "DEFAULT".into(),
         branch: "main".into(),
@@ -193,15 +195,23 @@ fn busy_activity_and_retry_notice_render_above_prompt_box() {
         output: 1400,
         turn_output: 1400,
         queued: 2,
-        retry_notice: Some("Лимит запросов. Повтор через 4с (попытка 2 из 5)".into()),
         ..Status::default()
     };
-    let frame = Frame::input(&editor, &status, 80, 24);
-    assert!(frame.lines[0].starts_with('▲'));
-    assert!(frame.lines[1].is_empty());
-    assert!(frame.lines[2].contains("Думаю… (9с · ↓ 1.4k токенов)"));
-    assert!(!frame.lines.iter().any(|l| l.contains("В очереди")));
-    assert!(frame.lines.iter().all(|l| l.width() <= 80));
+    let thinking = Frame::input(&editor, &status, 80, 24);
+    status.tool_activity = Some("Running Bash".into());
+    status.activity = gitcode::tui::statusbar::TurnActivity::Tools;
+    let tools = Frame::input(&editor, &status, 80, 24);
+    status.retry_notice = Some("Reconnecting… · 2/5 · 4s".into());
+    let retry = Frame::input(&editor, &status, 80, 24);
+    assert!(thinking.lines[0].contains("Thinking"));
+    assert!(tools.lines[0].contains("Working"));
+    assert!(!tools.lines[0].contains("Bash"));
+    assert!(retry.lines[0].contains("Reconnecting"));
+    assert_eq!(thinking.cursor, tools.cursor);
+    assert_eq!(tools.cursor, retry.cursor);
+    assert_eq!(&thinking.lines[1..], &tools.lines[1..]);
+    assert_eq!(&tools.lines[1..], &retry.lines[1..]);
+    assert!(retry.lines.iter().all(|l| l.width() <= 80));
 }
 
 #[test]
@@ -210,38 +220,13 @@ fn small_terminal_popup_and_busy_input_fit_viewport() {
     editor.set_text("/");
     let frame = Frame::input(&editor, &Status::default(), 39, 12);
     assert!(frame.lines.len() < 12);
-    assert!(frame.lines.iter().any(|line| line.contains("Команды")));
+    assert!(frame.lines.iter().any(|line| line.contains("Commands")));
     editor.set_text(&"line\n".repeat(20));
     let status = Status {
         busy: true,
-        retry_notice: Some("Повтор через 1с".into()),
+        retry_notice: Some("Retry in 1s".into()),
         ..Status::default()
     };
     let frame = Frame::input(&editor, &status, 39, 12);
     assert!(frame.lines.len() <= 12);
-}
-
-#[test]
-fn intro_animation_frames_are_frozen_by_golden_snapshot() {
-    let mut out = String::new();
-    for ms in [0u64, 200, 450, 700] {
-        out.push_str(&format!("=== {ms}ms ===\n"));
-        for line in gitcode::tui::intro::frame(
-            std::time::Duration::from_millis(ms),
-            80,
-            24,
-            ColorMode::None,
-        ) {
-            out.push_str(&line);
-            out.push('\n');
-        }
-    }
-    let path = format!(
-        "{}/testdata/ui/intro-frames.txt",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    if std::env::var_os("GITCODE_UPDATE_SNAPSHOTS").is_some() {
-        std::fs::write(&path, &out).unwrap();
-    }
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), out);
 }

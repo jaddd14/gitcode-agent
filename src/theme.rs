@@ -20,9 +20,10 @@ pub enum ColorMode {
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Available rose accent palettes.
+/// Available terminal palettes. The legacy type name preserves the public config API.
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
+#[repr(u8)]
 pub enum RosePreset {
     /// Classic rose accent.
     #[default]
@@ -33,19 +34,28 @@ pub enum RosePreset {
     DustyRose,
     /// Wine-toned rose accent.
     WineRose,
+    /// Neutral black canvas with gray chrome and bright text.
+    Black,
 }
 
 impl RosePreset {
     /// Stable picker ordering.
-    pub const ALL: [Self; 4] = [Self::Rose, Self::DarkRose, Self::DustyRose, Self::WineRose];
+    pub const ALL: [Self; 5] = [
+        Self::Rose,
+        Self::DarkRose,
+        Self::DustyRose,
+        Self::WineRose,
+        Self::Black,
+    ];
 
     /// User-facing palette name.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Rose => "Роза",
-            Self::DarkRose => "Тёмная роза",
-            Self::DustyRose => "Пыльная роза",
-            Self::WineRose => "Винная роза",
+            Self::Rose => "Rose",
+            Self::DarkRose => "Dark Rose",
+            Self::DustyRose => "Dusty Rose",
+            Self::WineRose => "Wine Rose",
+            Self::Black => "Black",
         }
     }
 
@@ -55,6 +65,7 @@ impl RosePreset {
             Self::DarkRose => Rgb(144, 57, 88),
             Self::DustyRose => Rgb(166, 99, 123),
             Self::WineRose => Rgb(143, 53, 83),
+            Self::Black => Rgb(218, 218, 218),
         }
     }
 }
@@ -74,20 +85,32 @@ pub enum WhiteMode {
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThemeChoice {
-    /// Selected rose accent.
+    /// Selected palette.
     pub preset: RosePreset,
     /// Selected text-white intensity.
     pub white: WhiteMode,
 }
 
-static ACTIVE: AtomicU8 = AtomicU8::new(4);
+const PRESET_MASK: u8 = 0b0111;
+const PURE_WHITE: u8 = 0b1000;
+static ACTIVE: AtomicU8 = AtomicU8::new(PURE_WHITE);
 
-/// Read the process-local palette preference without accessing configuration.
-pub fn active_choice() -> ThemeChoice {
-    let value = ACTIVE.load(Ordering::Relaxed);
+fn encode_choice(choice: ThemeChoice) -> u8 {
+    choice.preset as u8
+        | if choice.white == WhiteMode::Pure {
+            PURE_WHITE
+        } else {
+            0
+        }
+}
+
+fn decode_choice(value: u8) -> ThemeChoice {
     ThemeChoice {
-        preset: RosePreset::ALL[usize::from(value & 3)],
-        white: if value & 4 == 0 {
+        preset: RosePreset::ALL
+            .get(usize::from(value & PRESET_MASK))
+            .copied()
+            .unwrap_or_default(),
+        white: if value & PURE_WHITE == 0 {
             WhiteMode::Soft
         } else {
             WhiteMode::Pure
@@ -95,17 +118,45 @@ pub fn active_choice() -> ThemeChoice {
     }
 }
 
+/// Read the process-local palette preference without accessing configuration.
+pub fn active_choice() -> ThemeChoice {
+    decode_choice(ACTIVE.load(Ordering::Relaxed))
+}
+
 /// Apply the process-local palette without writing user configuration.
 pub fn set_active(choice: ThemeChoice) {
-    ACTIVE.store(
-        choice.preset as u8
-            | if choice.white == WhiteMode::Pure {
-                4
-            } else {
-                0
-            },
-        Ordering::Relaxed,
-    );
+    ACTIVE.store(encode_choice(choice), Ordering::Relaxed);
+}
+
+/// Quiet interaction colors for ordinary tool runs, independent of the action accent.
+///
+/// Use the surface as a small in-row fill around content, not as room-wide chrome.
+/// Warnings, permission requests and errors retain their own semantic styling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolChrome {
+    /// Opaque neutral fill for compact command chips.
+    pub surface: Rgb,
+    /// Primary command and tool-result text.
+    pub text: Rgb,
+    /// Secondary details, such as a tool count or timing.
+    pub muted: Rgb,
+    /// Structural mark or divider for ordinary tool activity.
+    pub accent: Rgb,
+}
+
+/// Dedicated upper-transcript colors; never use these for the composer or its status row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptChrome {
+    /// Restrained foreground accent for upper markers or short headings.
+    pub accent: Rgb,
+    /// Main upper-transcript ink.
+    pub text: Rgb,
+    /// Secondary text for metadata and quiet evidence.
+    pub muted: Rgb,
+    /// Non-text structure, such as a branch or running marker.
+    pub structure: Rgb,
+    /// Neutral fill only where syntax needs a small, readable code treatment.
+    pub surface: Rgb,
 }
 
 /// Single source of terminal visual identity.
@@ -123,11 +174,11 @@ pub struct Theme {
     pub selection: Rgb,
     /// Structural border.
     pub border: Rgb,
-    /// Strong rose action.
+    /// Strong action accent.
     pub rose_deep: Rgb,
     /// Primary action accent.
     pub rose: Rgb,
-    /// Soft rose decoration.
+    /// Soft decoration accent.
     pub rose_soft: Rgb,
     /// Main text and metadata.
     pub text: Rgb,
@@ -155,7 +206,7 @@ impl Theme {
     /// Resolve a palette deterministically without changing the active preference.
     pub fn from_choice(choice: ThemeChoice) -> Self {
         let rose = choice.preset.color();
-        Self {
+        let classic = Self {
             bg: Rgb(20, 17, 19),
             panel: Rgb(12, 10, 12),
             panel_text: Rgb(171, 169, 174),
@@ -175,7 +226,126 @@ impl Theme {
             error: Rgb(255, 92, 122),
             diff_add_bg: Rgb(22, 43, 34),
             diff_del_bg: Rgb(54, 20, 36),
+        };
+        if choice.preset == RosePreset::Black {
+            Self {
+                bg: Rgb(0, 0, 0),
+                panel: Rgb(13, 13, 13),
+                panel_text: Rgb(182, 182, 182),
+                panel_hover: Rgb(25, 25, 25),
+                selection: Rgb(39, 39, 39),
+                border: Rgb(87, 87, 87),
+                rose_soft: Rgb(239, 239, 239),
+                rose_deep: Rgb(156, 156, 156),
+                text: if choice.white == WhiteMode::Soft {
+                    Rgb(232, 232, 232)
+                } else {
+                    classic.text
+                },
+                placeholder: Rgb(144, 144, 144),
+                ..classic
+            }
+        } else {
+            classic
         }
+    }
+
+    /// Neutral tool tones that stay readable on a short chip over a translucent terminal.
+    pub fn tool_chrome(&self) -> ToolChrome {
+        let surface = if self.has_black_canvas() {
+            Rgb(22, 22, 22)
+        } else {
+            Rgb(34, 34, 34)
+        };
+        ToolChrome {
+            surface,
+            text: Rgb(228, 228, 228),
+            muted: Rgb(168, 168, 168),
+            accent: Rgb(153, 153, 153),
+        }
+    }
+
+    /// Scoped upper palette. The existing composer and semantic colors remain unchanged.
+    ///
+    /// Rose variants now use the same warm upper treatment without a config
+    /// migration. Black stays monochrome. No host background changes are implied.
+    pub fn transcript_chrome(&self) -> TranscriptChrome {
+        if self.has_black_canvas() {
+            TranscriptChrome {
+                accent: Rgb(189, 189, 189),
+                text: Rgb(228, 228, 228),
+                muted: Rgb(168, 168, 168),
+                structure: Rgb(128, 128, 128),
+                surface: Rgb(22, 22, 22),
+            }
+        } else {
+            TranscriptChrome {
+                accent: Rgb(218, 159, 92),
+                text: Rgb(233, 227, 217),
+                muted: Rgb(180, 172, 160),
+                structure: Rgb(145, 134, 119),
+                surface: Rgb(33, 31, 29),
+            }
+        }
+    }
+
+    /// Whether this palette owns the black background of its rendered cells.
+    pub fn has_black_canvas(&self) -> bool {
+        self.bg == Rgb(0, 0, 0)
+    }
+
+    /// Keep a styled row on the black canvas without overriding inline highlight colors.
+    ///
+    /// The caller sets terminal line bounds and emits its usual reset after writing.
+    /// Other palettes and no-color output continue to use the host terminal defaults.
+    pub fn canvas_row(&self, styled: &str, mode: ColorMode) -> String {
+        self.canvas_style(mode)
+            .map_or_else(|| styled.to_owned(), |canvas| canvas.row(styled))
+    }
+
+    pub(crate) fn canvas_style(&self, mode: ColorMode) -> Option<CanvasStyle> {
+        (self.has_black_canvas() && mode != ColorMode::None).then(|| CanvasStyle {
+            background: background(self.bg, mode),
+            foreground: foreground(self.text, mode),
+        })
+    }
+}
+
+/// ANSI defaults owned by one viewport paint, not by the host terminal.
+#[derive(PartialEq, Eq)]
+pub(crate) struct CanvasStyle {
+    pub(crate) background: String,
+    foreground: String,
+}
+
+impl CanvasStyle {
+    pub(crate) fn row(&self, styled: &str) -> String {
+        let mut row = format!("{}{}", self.background, self.foreground);
+        let mut tail = styled;
+        while let Some(index) = tail.find('\x1b') {
+            row.push_str(&tail[..index]);
+            tail = &tail[index..];
+            let escape = ["\x1b[0m", "\x1b[m", "\x1b[39m", "\x1b[49m"]
+                .into_iter()
+                .find(|escape| tail.starts_with(escape));
+            if let Some(escape) = escape {
+                match escape {
+                    "\x1b[39m" => row.push_str(&self.foreground),
+                    "\x1b[49m" => row.push_str(&self.background),
+                    _ => {
+                        row.push_str(escape);
+                        row.push_str(&self.background);
+                        row.push_str(&self.foreground);
+                    }
+                }
+                tail = &tail[escape.len()..];
+            } else {
+                row.push('\x1b');
+                tail = &tail[1..];
+            }
+        }
+        row.push_str(tail);
+        row
     }
 }
 
@@ -335,7 +505,10 @@ mod tests {
     use super::*;
     #[test]
     fn rose_variants_follow_hsl_offsets() {
-        for preset in RosePreset::ALL {
+        for preset in RosePreset::ALL
+            .into_iter()
+            .filter(|preset| *preset != RosePreset::Black)
+        {
             let theme = Theme::from_choice(ThemeChoice {
                 preset,
                 white: WhiteMode::Soft,
@@ -359,7 +532,10 @@ mod tests {
 
     #[test]
     fn rose_variants_use_hsl_offsets() {
-        for preset in RosePreset::ALL {
+        for preset in RosePreset::ALL
+            .into_iter()
+            .filter(|preset| *preset != RosePreset::Black)
+        {
             let theme = Theme::from_choice(ThemeChoice {
                 preset,
                 white: WhiteMode::Soft,
@@ -385,6 +561,175 @@ mod tests {
             })
             .text,
             Rgb(255, 255, 255)
+        );
+    }
+
+    #[test]
+    fn black_is_neutral_legible_and_configurable_without_changing_the_default(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let config: ThemeChoice = toml::from_str("preset = \"black\"\nwhite = \"soft\"")?;
+        assert_eq!(config.preset, RosePreset::Black);
+        assert_eq!(decode_choice(encode_choice(config)), config);
+        assert_eq!(decode_choice(PURE_WHITE), ThemeChoice::default());
+        let serialized = toml::to_string(&config)?;
+        assert_eq!(toml::from_str::<ThemeChoice>(&serialized)?, config);
+        let black = Theme::from_choice(config);
+        assert!(black.has_black_canvas());
+        assert_eq!(black.bg, Rgb(0, 0, 0));
+        for Rgb(r, g, b) in [
+            black.panel,
+            black.panel_text,
+            black.panel_hover,
+            black.selection,
+            black.border,
+            black.rose,
+            black.rose_soft,
+            black.rose_deep,
+            black.text,
+            black.placeholder,
+        ] {
+            assert_eq!(r, g);
+            assert_eq!(g, b);
+        }
+        assert!(black.text.0 >= 230);
+        assert!(black.panel_text.0 >= 170);
+        assert!(black.placeholder.0 >= 140);
+        let classic = Theme::from_choice(ThemeChoice::default());
+        assert_eq!(classic.rose, Rgb(184, 74, 116));
+        assert_eq!(classic.bg, Rgb(20, 17, 19));
+        assert_eq!(black.warn, classic.warn);
+        assert_eq!(black.error, classic.error);
+        Ok(())
+    }
+
+    #[test]
+    fn tool_chrome_is_neutral_readable_and_does_not_replace_semantic_colors() {
+        fn luminance(Rgb(r, g, b): Rgb) -> f64 {
+            let channel = |v| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+        }
+
+        for preset in RosePreset::ALL {
+            let theme = Theme::from_choice(ThemeChoice {
+                preset,
+                ..ThemeChoice::default()
+            });
+            let tool = theme.tool_chrome();
+            assert!(luminance(tool.surface) > luminance(theme.bg));
+            for color in [tool.surface, tool.text, tool.muted, tool.accent] {
+                assert_eq!(color.0, color.1);
+                assert_eq!(color.1, color.2);
+            }
+            for ink in [tool.text, tool.muted, tool.accent] {
+                assert!((luminance(ink) + 0.05) / (luminance(tool.surface) + 0.05) >= 4.5);
+            }
+            assert_ne!(tool.accent, theme.warn);
+            assert_ne!(tool.accent, theme.error);
+        }
+    }
+
+    #[test]
+    fn tool_chrome_has_legible_basic_color_and_no_color_fallback() {
+        let tool = Theme::from_choice(ThemeChoice::default()).tool_chrome();
+        assert_eq!(
+            background(tool.surface, ColorMode::TrueColor),
+            "\x1b[48;2;34;34;34m"
+        );
+        assert_eq!(background(tool.surface, ColorMode::Ansi16), "\x1b[40m");
+        assert_eq!(foreground(tool.text, ColorMode::Ansi16), "\x1b[97m");
+        assert_eq!(foreground(tool.muted, ColorMode::Ansi16), "\x1b[37m");
+        assert_eq!(background(tool.surface, ColorMode::None), "");
+        assert_eq!(foreground(tool.text, ColorMode::None), "");
+    }
+
+    #[test]
+    fn amber_upper_roles_keep_saved_presets_and_composer_colors_intact() {
+        let saved = [
+            (RosePreset::Rose, Rgb(184, 74, 116)),
+            (RosePreset::DarkRose, Rgb(144, 57, 88)),
+            (RosePreset::DustyRose, Rgb(166, 99, 123)),
+            (RosePreset::WineRose, Rgb(143, 53, 83)),
+        ];
+        for (preset, legacy) in saved {
+            let theme = Theme::from_choice(ThemeChoice {
+                preset,
+                ..ThemeChoice::default()
+            });
+            let upper = theme.transcript_chrome();
+            assert_eq!(upper.accent, Rgb(218, 159, 92));
+            assert_eq!(upper.surface, Rgb(33, 31, 29));
+            assert_eq!(theme.rose, legacy);
+            assert_eq!(theme.border, Rgb(68, 66, 70));
+            assert_eq!(theme.placeholder, Rgb(85, 84, 82));
+            assert_eq!(theme.error, Rgb(255, 92, 122));
+            assert_eq!(theme.warn, Rgb(244, 201, 93));
+            assert!(!theme.has_black_canvas());
+        }
+        let black = Theme::from_choice(ThemeChoice {
+            preset: RosePreset::Black,
+            ..ThemeChoice::default()
+        });
+        let upper = black.transcript_chrome();
+        for Rgb(r, g, b) in [
+            upper.accent,
+            upper.text,
+            upper.muted,
+            upper.structure,
+            upper.surface,
+        ] {
+            assert_eq!(r, g);
+            assert_eq!(g, b);
+        }
+        assert!(black.has_black_canvas());
+    }
+
+    #[test]
+    fn upper_ink_keeps_primary_and_secondary_text_legible_on_dark_translucency() {
+        fn luminance(Rgb(r, g, b): Rgb) -> f64 {
+            let linear = |v| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+
+        let theme = Theme::from_choice(ThemeChoice::default());
+        let chrome = theme.transcript_chrome();
+        let backdrop = luminance(Rgb(52, 48, 61)) + 0.05;
+        for ink in [chrome.accent, chrome.text, chrome.muted] {
+            assert!((luminance(ink) + 0.05) / backdrop >= 4.5);
+        }
+        assert!((luminance(chrome.structure) + 0.05) / backdrop >= 3.0);
+    }
+
+    #[test]
+    fn canvas_defaults_restore_after_inline_styles_without_affecting_other_themes() {
+        let row = "a\x1b[48;2;13;13;13mhighlight\x1b[0m plain\x1b[39m tone\x1b[49m";
+        let black = Theme::from_choice(ThemeChoice {
+            preset: RosePreset::Black,
+            ..ThemeChoice::default()
+        });
+        let result = black.canvas_row(row, ColorMode::TrueColor);
+        let ink = "\x1b[48;2;0;0;0m\x1b[38;2;255;255;255m";
+        assert!(result.starts_with(ink));
+        assert!(result.contains("\x1b[48;2;13;13;13mhighlight"));
+        assert!(result.contains(&format!("\x1b[0m{ink} plain")));
+        assert!(result.ends_with("\x1b[38;2;255;255;255m tone\x1b[48;2;0;0;0m"));
+        assert_eq!(black.canvas_row(row, ColorMode::None), row);
+        assert_eq!(
+            Theme::from_choice(ThemeChoice::default()).canvas_row(row, ColorMode::TrueColor),
+            row
         );
     }
 

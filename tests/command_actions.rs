@@ -98,14 +98,14 @@ async fn command_actions_are_honest_permission_checked_and_isolated() {
         compaction: gitcode::agent::context::Compaction::new(200_000, 0.9),
     };
     let mut status = Status::default();
-    let mut messages = vec![Message::text(Role::Assistant, "Ответ для проверки")];
+    let mut messages = vec![Message::text(Role::Assistant, "Answer for testing")];
     agent.compaction.window = 64_000;
     let context_card = run("/context", &mut agent, &mut messages, &mut status).await;
     assert!(context_card.contains("64.0k"), "{context_card}");
-    assert!(!context_card.contains("условный: 200k"));
+    assert!(!context_card.contains("placeholder: 200k"));
     agent.compaction.window = 200_000;
     let copy = run("/copy", &mut agent, &mut messages, &mut status).await;
-    assert!(copy.contains("Копирование не выполнено"));
+    assert!(copy.contains("Could not copy"));
     assert!(status.toast.is_none());
 
     status.model = agent.model.clone();
@@ -117,7 +117,7 @@ async fn command_actions_are_honest_permission_checked_and_isolated() {
     for mode in [Mode::Default, Mode::Plan] {
         agent.tools.permissions.set_mode(mode);
         let init = run("/init", &mut agent, &mut messages, &mut status).await;
-        assert!(init.contains("не создан"));
+        assert!(init.contains("was not created"));
         assert!(!workspace.join("GITCODE.md").exists());
     }
     agent.tools.permissions.set_mode(Mode::AcceptEdits);
@@ -128,20 +128,23 @@ async fn command_actions_are_honest_permission_checked_and_isolated() {
         .push(Rule::parse("Write(*)").unwrap());
     assert!(run("/init", &mut agent, &mut messages, &mut status)
         .await
-        .contains("не создан"));
+        .contains("was not created"));
     assert!(!workspace.join("GITCODE.md").exists());
     agent.tools.permissions.set_mode(Mode::Bypass);
     assert!(run("/init", &mut agent, &mut messages, &mut status)
         .await
-        .contains("Создан шаблон"));
+        .contains("Created an instructions template"));
     std::fs::remove_file(workspace.join("GITCODE.md")).unwrap();
     agent.tools.read_state.clear();
     agent.tools.permissions.deny.clear();
     agent.tools.permissions.set_mode(Mode::AcceptEdits);
     assert!(run("/init", &mut agent, &mut messages, &mut status)
         .await
-        .contains("Создан шаблон"));
+        .contains("Created an instructions template"));
     let template = std::fs::read(workspace.join("GITCODE.md")).unwrap();
+    assert!(std::str::from_utf8(&template)
+        .unwrap()
+        .starts_with("# GitCode project instructions"));
     run("/init", &mut agent, &mut messages, &mut status).await;
     assert_eq!(
         std::fs::read(workspace.join("GITCODE.md")).unwrap(),
@@ -162,14 +165,21 @@ async fn command_actions_are_honest_permission_checked_and_isolated() {
         &mut status,
     )
     .await;
-    assert!(restored.contains("Контекст загружен"));
-    assert!(restored.contains("активный журнал сохранения"));
+    assert!(restored.contains("Loaded context"));
+    assert!(restored.contains("active session log"));
     assert_eq!(
         serde_json::to_value(&messages).unwrap(),
         serde_json::to_value(store.resume(&session.id).unwrap().messages).unwrap()
     );
     let before = serde_json::to_value(&messages).unwrap();
-    for invalid in ["not-a-session", "../../escape"] {
+    let damaged = store.create("Broken", None).unwrap();
+    let path = store.directory().join(format!("{}.jsonl", damaged.id));
+    std::fs::write(&path, "invalid record\n").unwrap();
+    let listing = run("/resume", &mut agent, &mut messages, &mut status).await;
+    assert!(listing.contains("Saved context"), "{listing}");
+    assert!(listing.contains("Skipped 1 invalid chat log"), "{listing}");
+    assert_eq!(serde_json::to_value(&messages).unwrap(), before);
+    for invalid in ["not-a-session", "../../escape", &damaged.id] {
         assert!(run(
             &format!("/resume {invalid}"),
             &mut agent,
@@ -177,19 +187,19 @@ async fn command_actions_are_honest_permission_checked_and_isolated() {
             &mut status
         )
         .await
-        .contains("не изменён"));
+        .contains("Current context unchanged"));
         assert_eq!(serde_json::to_value(&messages).unwrap(), before);
     }
     assert!(run("/commit draft", &mut agent, &mut messages, &mut status)
         .await
-        .contains("Коммит не создаётся"));
+        .contains("No commit created"));
     assert!(run("/vim", &mut agent, &mut messages, &mut status)
         .await
-        .contains("Vim не реализован"));
+        .contains("Vim mode is not available"));
     assert!(
         run("/theme unsupported", &mut agent, &mut messages, &mut status)
             .await
-            .contains("не поддерживает аргументы")
+            .contains("does not accept arguments")
     );
     assert!(run(
         "/config max_turns invalid",
@@ -198,7 +208,7 @@ async fn command_actions_are_honest_permission_checked_and_isolated() {
         &mut status
     )
     .await
-    .contains("не изменено"));
+    .contains("Value unchanged"));
     assert_eq!(agent.max_turns, 4);
     run(
         "/config max_turns 0",
@@ -223,7 +233,7 @@ async fn command_actions_are_honest_permission_checked_and_isolated() {
         &mut status
     )
     .await
-    .contains("отклонено"));
+    .contains("Export denied"));
     assert!(!workspace.join("denied.json").exists());
     agent.tools.permissions.ask.clear();
     assert!(run(
@@ -233,7 +243,7 @@ async fn command_actions_are_honest_permission_checked_and_isolated() {
         &mut status
     )
     .await
-    .contains("успешно сохранён"));
+    .contains("Conversation saved"));
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(
             &std::fs::read(workspace.join("conversation.json")).unwrap()

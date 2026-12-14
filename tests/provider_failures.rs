@@ -118,3 +118,39 @@ async fn hard_timeout_cancels_the_stream() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn validation_error_body_uses_the_same_attempt_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let body = b"This standard error response was delayed.";
+        let mut buffer = [0; 8192];
+        let _ = socket.read(&mut buffer).await.unwrap();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let _ = socket.write_all(body).await;
+    });
+    let client = Client::new(
+        &format!("http://{address}"),
+        None,
+        false,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), client.run(&request(), None))
+        .await
+        .unwrap(); // An ordinary error must not stall past the request timeout.
+    assert_eq!(result.unwrap_err(), "provider HTTP status 400");
+    server.abort();
+}

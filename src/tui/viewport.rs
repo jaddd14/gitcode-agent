@@ -1,5 +1,6 @@
 //! Fixed composer and an in-memory, incrementally painted conversation viewport.
 use super::render::Frame;
+use crate::theme::CanvasStyle;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use std::{
     io::{self, Write},
@@ -11,6 +12,10 @@ use unicode_width::UnicodeWidthStr;
 #[derive(Default)]
 pub(super) struct Viewport {
     history: Vec<String>,
+    heading_rows: usize,
+    tool_block: bool,
+    // Completed visual lines of a still-unvalidated provider reply.
+    draft: Vec<String>,
     frame: Option<Frame>,
     prefix: usize,
     offset: usize,
@@ -21,6 +26,7 @@ pub(super) struct Viewport {
     previous_count: usize,
     screen: Vec<String>,
     drawn: Vec<String>,
+    drawn_canvas: Option<CanvasStyle>,
     drawn_cursor: Option<(usize, usize)>,
     selection: Option<Selection>,
     // Geometry of the last painted frame, used to translate mouse rows into
@@ -70,10 +76,11 @@ impl Viewport {
     /// Move the conversation by `rows` lines immediately, exactly like Codex:
     /// no per-frame animation, so a wheel notch lands where the operator expects.
     pub fn scroll_lines(&mut self, rows: isize) {
+        // Offsets are measured backwards from the live tail.
         self.target_offset = if rows < 0 {
-            self.target_offset.saturating_sub(rows.unsigned_abs())
+            self.target_offset.saturating_add(rows.unsigned_abs())
         } else {
-            self.target_offset.saturating_add(rows as usize)
+            self.target_offset.saturating_sub(rows as usize)
         };
         self.offset = self.target_offset;
     }
@@ -86,16 +93,109 @@ impl Viewport {
     pub fn scrolled_back(&self) -> bool {
         self.offset > 0
     }
+    pub(super) fn heading_visible(&self) -> bool {
+        !self.scrolled_back()
+            && self.selection.is_none()
+            && self.view_begin == 0
+            && self.view_chat_height >= 3
+            && [&self.history, &self.screen].into_iter().all(|rows| {
+                rows.get(..3).is_some_and(|heading| {
+                    heading
+                        .iter()
+                        .all(|row| row.contains(super::header::MARK_END))
+                })
+            })
+    }
+
+    /// Replace the original header without replaying or discarding the conversation.
+    pub(super) fn set_heading(&mut self, heading: &[String]) {
+        if self.history[..self.heading_rows] == *heading {
+            return;
+        }
+        if self.selection.as_ref().is_some_and(|selection| {
+            !selection.composer
+                && (self.heading_rows != heading.len()
+                    || selection.anchor.0.min(selection.cursor.0) < self.heading_rows)
+        }) {
+            self.selection = None;
+        }
+        self.history
+            .splice(..self.heading_rows, heading.iter().cloned());
+        self.heading_rows = heading.len();
+    }
+
+    pub(super) fn replace_heading_mark(&mut self, heading: &[String]) {
+        if let (Some(old), Some(new)) = (self.history.get_mut(..3), heading.get(..3)) {
+            for (row, next) in old.iter_mut().zip(new) {
+                if let (Some((_, copy)), Some((mark, _))) = (
+                    row.split_once(super::header::MARK_END),
+                    next.split_once(super::header::MARK_END),
+                ) {
+                    *row = format!("{mark}{}{copy}", super::header::MARK_END);
+                }
+            }
+        }
+    }
+
     pub fn append(&mut self, rows: &[String]) {
         // One empty row separates turns; models emit runs of newlines around
         // tool calls, and repeating them stretches the transcript.
         for row in rows {
+            if !row.is_empty() {
+                self.tool_block = false;
+            }
             if row.is_empty() && self.history.last().is_some_and(String::is_empty) {
                 continue;
             }
             self.history.push(row.clone());
         }
     }
+    pub fn append_tool_group(&mut self, rows: &[String]) {
+        if rows.iter().any(|row| !row.is_empty()) {
+            super::tool_card::append_compact_group(&mut self.history, rows, self.tool_block);
+            self.tool_block = true;
+        }
+    }
+
+    pub fn tool_block_has_gap(&self) -> bool {
+        self.tool_block && self.draft.is_empty()
+    }
+
+    pub fn append_draft(&mut self, rows: &[String]) {
+        for row in rows {
+            if row.is_empty()
+                && self
+                    .draft
+                    .last()
+                    .or_else(|| self.history.last())
+                    .is_some_and(String::is_empty)
+            {
+                continue;
+            }
+            self.draft.push(row.clone());
+        }
+    }
+
+    pub fn discard_draft(&mut self) {
+        self.draft.clear();
+        // An older selection in committed history remains anchored. A selection
+        // intersecting the replacement tail would otherwise copy stale text.
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|s| !s.composer && s.cursor.0.max(s.anchor.0) >= self.history.len())
+        {
+            self.selection = None;
+        }
+    }
+
+    pub fn commit_draft(&mut self) {
+        if self.draft.iter().any(|row| !row.is_empty()) {
+            self.tool_block = false;
+        }
+        self.history.append(&mut self.draft);
+    }
+
     pub fn clear(&mut self) {
         let step = self.scroll_step;
         let animation = self.scroll_animation;
@@ -149,6 +249,7 @@ impl Viewport {
         }
         s.text = selected_rows(
             history,
+            &self.draft,
             frame_lines.map_or(empty, |f| f.lines.as_slice()),
             a,
             b,
@@ -311,8 +412,18 @@ impl Viewport {
         s.copied = true;
         Ok(None)
     }
+    #[cfg(test)]
+    fn draw(&mut self, writer: &mut impl Write, size: (usize, usize)) -> io::Result<()> {
+        self.draw_with_canvas(writer, size, None)
+    }
+
     #[allow(clippy::too_many_lines)]
-    pub fn draw(&mut self, writer: &mut impl Write, size: (usize, usize)) -> io::Result<()> {
+    pub(super) fn draw_with_canvas(
+        &mut self,
+        writer: &mut impl Write,
+        size: (usize, usize),
+        canvas: Option<CanvasStyle>,
+    ) -> io::Result<()> {
         let Some(frame) = self.frame.clone() else {
             return Ok(());
         };
@@ -320,14 +431,24 @@ impl Viewport {
         let prefix = self.prefix.min(frame.lines.len());
         let composer = &frame.lines[prefix..];
         let chat_height = height.saturating_sub(composer.len());
-        let count = self.history.len() + prefix;
-        if self.offset > 0 {
-            let added = count.saturating_sub(self.previous_count);
-            self.offset = self.offset.saturating_add(added);
-            self.target_offset = self.target_offset.saturating_add(added);
-        }
-        self.previous_count = count;
+        let fixed = self.history.len() + self.draft.len();
+        let count = fixed + prefix;
         let max_offset = count.saturating_sub(chat_height);
+        let previous_max = self.previous_count.saturating_sub(self.view_chat_height);
+        // Keep the first content row fixed when output grows *or shrinks*,
+        // and when the composer changes height. At offset zero follow the tail.
+        let translate = |offset: usize| {
+            if offset == 0 {
+                0
+            } else if max_offset >= previous_max {
+                offset.saturating_add(max_offset - previous_max)
+            } else {
+                offset.saturating_sub(previous_max - max_offset)
+            }
+        };
+        self.offset = translate(self.offset);
+        self.target_offset = translate(self.target_offset);
+        self.previous_count = count;
         self.target_offset = self.target_offset.min(max_offset);
         self.offset = self.offset.min(max_offset);
         if self.scroll_animation {
@@ -364,8 +485,10 @@ impl Viewport {
         for (screen_row, idx) in (begin..end).enumerate() {
             rows[screen_row] = if idx < self.history.len() {
                 self.history[idx].clone()
+            } else if idx < fixed {
+                self.draft[idx - self.history.len()].clone()
             } else {
-                frame.lines[idx - self.history.len()].clone()
+                frame.lines[idx - fixed].clone()
             };
         }
         for (i, row) in composer.iter().take(height).enumerate() {
@@ -454,16 +577,60 @@ impl Viewport {
             (r >= prefix && chat_height + r - prefix < height)
                 .then(|| (chat_height + r - prefix, c.min(width.saturating_sub(1))))
         });
-        if self.drawn == rows && self.drawn_cursor == cursor {
+        let canvas_changed = self.drawn_canvas != canvas;
+        if !canvas_changed && self.drawn == rows && self.drawn_cursor == cursor {
             return Ok(());
+        }
+        // A startup mark turn only changes solid glyphs in its own cells.
+        // Leave the composer, metadata and visible caret untouched.
+        if !canvas_changed
+            && self.selection.is_none()
+            && self.drawn_cursor == cursor
+            && self.drawn.len() == rows.len()
+        {
+            let patches = self
+                .drawn
+                .iter()
+                .zip(&rows)
+                .enumerate()
+                .filter(|(_, (old, new))| old != new)
+                .map(|(i, (old, new))| mark_cells(old, new).map(|cells| (i, cells)))
+                .collect::<Option<Vec<_>>>();
+            if let Some(patches) = patches.filter(|patches| !patches.is_empty()) {
+                write!(writer, "\x1b[?2026h\x1b7")?;
+                for (row, cells) in patches {
+                    for (column, cell) in cells {
+                        let ink = canvas
+                            .as_ref()
+                            .map_or_else(|| cell.clone(), |canvas| canvas.row(&cell));
+                        write!(writer, "\x1b[{};{}H{ink}\x1b[0m", row + 1, column + 1)?;
+                    }
+                }
+                write!(writer, "\x1b8\x1b[?2026l")?;
+                self.drawn = rows;
+                return writer.flush();
+            }
         }
         self.drawn_cursor = cursor;
         write!(writer, "\x1b[?2026h\x1b[?25l")?;
         for (i, row) in rows.iter().enumerate() {
-            if self.drawn.get(i) != Some(row) {
-                write!(writer, "\x1b[{};1H{}\x1b[0m\x1b[K", i + 1, row)?;
+            if canvas_changed || self.drawn.get(i) != Some(row) {
+                if let Some(canvas) = &canvas {
+                    // Fill the part of the row after the text in the same canvas color.
+                    // Reset only afterwards so the host terminal keeps its own defaults.
+                    write!(
+                        writer,
+                        "\x1b[{};1H{}{}\x1b[K\x1b[0m",
+                        i + 1,
+                        canvas.row(row),
+                        canvas.background
+                    )?;
+                } else {
+                    write!(writer, "\x1b[{};1H{}\x1b[0m\x1b[K", i + 1, row)?;
+                }
             }
         }
+        self.drawn_canvas = canvas;
         self.drawn = rows;
         if let Some((row, col)) = cursor {
             write!(writer, "\x1b[{};{}H\x1b[?25h", row + 1, col + 1)?;
@@ -475,9 +642,33 @@ impl Viewport {
         self.drawn.clear();
     }
 }
+// The exact foreground-only heading format is generated by header.rs.
+fn mark_cells(old: &str, new: &str) -> Option<Vec<(usize, String)>> {
+    let (a, old_copy) = old.split_once(super::header::MARK_END)?;
+    let (b, new_copy) = new.split_once(super::header::MARK_END)?;
+    if old_copy != new_copy {
+        return None;
+    }
+    let (a_ink, a) = a.strip_prefix(" \x1b[38;2;")?.split_once('m')?;
+    let (b_ink, b) = b.strip_prefix(" \x1b[38;2;")?.split_once('m')?;
+    let width = super::header::MARK_COLUMNS;
+    if a_ink != b_ink || a.chars().count() != width || b.chars().count() != width {
+        return None;
+    }
+    Some(
+        a.chars()
+            .zip(b.chars())
+            .enumerate()
+            .filter(|(_, (old, new))| old != new)
+            .map(|(index, (_, glyph))| (index + 1, format!("\x1b[38;2;{b_ink}m{glyph}")))
+            .collect(),
+    )
+}
+
 /// Extract selected text from conversation content, independent of the viewport.
 fn selected_rows(
     history: &[String],
+    draft: &[String],
     frame_lines: &[String],
     start: (usize, usize),
     end: (usize, usize),
@@ -486,19 +677,18 @@ fn selected_rows(
     if start == end {
         return String::new();
     }
-    let total = history.len() + frame_lines.len();
+    let total = history.len() + draft.len() + frame_lines.len();
     let last = end.0.min(total.saturating_sub(1));
     let mut rows = Vec::new();
-    for row in start.0..=last {
-        let source = if row < history.len() {
-            history[row].clone()
-        } else {
-            frame_lines
-                .get(row - history.len())
-                .cloned()
-                .unwrap_or_default()
-        };
-        let line = super::plain(&source);
+    for (row, source) in history
+        .iter()
+        .chain(draft)
+        .chain(frame_lines)
+        .enumerate()
+        .take(last.saturating_add(1))
+        .skip(start.0)
+    {
+        let line = super::plain(source);
         let from = if row == start.0 { start.1 } else { 0 };
         let to = if row == end.0 {
             end.1.saturating_add(1)
@@ -544,6 +734,74 @@ mod tests {
             column,
             modifiers: KeyModifiers::NONE,
         }
+    }
+
+    #[test]
+    fn retry_replaces_only_the_unvalidated_tail() {
+        let mut v = Viewport::default();
+        v.append(&["earlier accepted reply".into()]);
+        v.append_draft(&["unvalidated prefix".into()]);
+        v.set_frame(
+            &Frame {
+                lines: vec!["live tail".into(), "prompt".into()],
+                cursor: None,
+            },
+            1,
+        );
+        let mut bytes = Vec::new();
+        v.draw(&mut bytes, (60, 12)).unwrap();
+        assert!(v.screen.iter().any(|row| row == "unvalidated prefix"));
+        v.discard_draft();
+        v.append_draft(&["retry succeeded".into()]);
+        v.commit_draft();
+        v.set_frame(
+            &Frame {
+                lines: vec!["prompt".into()],
+                cursor: None,
+            },
+            0,
+        );
+        v.draw(&mut bytes, (60, 12)).unwrap();
+        assert_eq!(v.history, ["earlier accepted reply", "retry succeeded"]);
+        assert!(v.screen.iter().all(|row| !row.contains("unvalidated")));
+    }
+
+    #[test]
+    fn black_canvas_repaints_empty_rows_and_does_not_change_default_colors() {
+        use crate::theme::{ColorMode, RosePreset, Theme, ThemeChoice};
+        let theme = Theme::from_choice(ThemeChoice {
+            preset: RosePreset::Black,
+            ..ThemeChoice::default()
+        });
+        let mut v = Viewport::default();
+        v.append(&["\x1b[48;2;22;43;34msemantic tint".into()]);
+        v.set_frame(
+            &Frame {
+                lines: vec!["prompt".into()],
+                cursor: None,
+            },
+            0,
+        );
+        let mut first = Vec::new();
+        v.draw_with_canvas(
+            &mut first,
+            (40, 4),
+            theme.canvas_style(ColorMode::TrueColor),
+        )
+        .unwrap();
+        let first = String::from_utf8(first).unwrap();
+        let black = "\x1b[48;2;0;0;0m";
+        assert!(first.contains(&format!("\x1b[2;1H{black}")));
+        assert!(first.contains(&format!("semantic tint{black}\x1b[K\x1b[0m")));
+        assert!(first.contains("\x1b[48;2;22;43;34msemantic tint"));
+        let mut next = Vec::new();
+        v.draw_with_canvas(&mut next, (40, 4), theme.canvas_style(ColorMode::TrueColor))
+            .unwrap();
+        assert!(next.is_empty());
+        v.draw(&mut next, (40, 4)).unwrap();
+        let next = String::from_utf8(next).unwrap();
+        assert!(next.contains("\x1b[2;1H\x1b[0m\x1b[K"));
+        assert!(!next.contains(black));
     }
 
     #[test]
@@ -595,6 +853,41 @@ mod tests {
         v.append(&["line 10".into()]);
         v.draw(&mut Vec::new(), (30, 5)).unwrap();
         assert_eq!(v.screen, ["line 0", "line 1", "line 2", "line 3", "prompt"]);
+    }
+
+    #[test]
+    fn keyboard_scroll_anchors_top_when_live_output_and_composer_change_size() {
+        let mut v = Viewport::default();
+        v.append(&(0..20).map(|n| format!("line {n}")).collect::<Vec<_>>());
+        v.set_frame(
+            &Frame {
+                lines: vec!["live tail".into(), "prompt".into()],
+                cursor: None,
+            },
+            1,
+        );
+        v.draw(&mut Vec::new(), (40, 5)).unwrap();
+        assert_eq!(v.screen[0], "line 17");
+        v.scroll_lines(-4);
+        v.draw(&mut Vec::new(), (40, 5)).unwrap();
+        assert_eq!(v.screen[0], "line 13");
+        assert!(v.scrolled_back());
+        v.set_frame(
+            &Frame {
+                lines: vec!["prompt".into(), "status".into(), "context".into()],
+                cursor: None,
+            },
+            0,
+        );
+        v.draw(&mut Vec::new(), (40, 5)).unwrap();
+        assert_eq!(v.screen[0], "line 13");
+        v.scroll_lines(1);
+        v.draw(&mut Vec::new(), (40, 5)).unwrap();
+        assert_eq!(v.screen[0], "line 14");
+        v.scroll_to_bottom();
+        v.draw(&mut Vec::new(), (40, 5)).unwrap();
+        assert_eq!(v.screen[0], "line 18");
+        assert!(!v.scrolled_back());
     }
 
     #[test]
@@ -725,6 +1018,50 @@ mod tests {
         let mut bytes = Vec::new();
         v.selection.as_mut().unwrap().changed -= Duration::from_secs(1);
         assert!(v.copy_if_due(&mut bytes).unwrap().is_some());
+    }
+
+    #[test]
+    fn idle_mascot_is_eligible_only_for_an_unclipped_live_heading() {
+        let marker = super::super::header::MARK_END;
+        let heading = vec![format!("art{marker}copy"); 3];
+        let mut view = Viewport {
+            history: heading.clone(),
+            screen: heading.clone(),
+            view_chat_height: 10,
+            ..Viewport::default()
+        };
+        assert!(view.heading_visible());
+        view.screen[0] = "clipped without the mark boundary".into();
+        assert!(!view.heading_visible());
+        view.screen = heading;
+        view.view_begin = 1;
+        assert!(!view.heading_visible());
+        view.view_begin = 0;
+        view.offset = 1;
+        assert!(!view.heading_visible());
+        view.offset = 0;
+        view.replace_heading_mark(&vec![format!("pose{marker}other copy"); 3]);
+        assert_eq!(view.history[0], format!("pose{marker}copy"));
+    }
+
+    #[test]
+    fn refreshing_heading_preserves_the_transcript_and_draft() {
+        let mut viewport = Viewport::default();
+        viewport.set_heading(&["GitCode".into(), "old model".into(), String::new()]);
+        viewport.append(&["previous user and assistant rows".into()]);
+        viewport.append_draft(&["draft".into()]);
+        viewport.set_heading(&["GitCode".into(), "new model and provider".into()]);
+        assert_eq!(
+            viewport.history,
+            [
+                "GitCode",
+                "new model and provider",
+                "previous user and assistant rows"
+            ]
+        );
+        assert_eq!(viewport.draft, ["draft"]);
+        viewport.set_heading(&[]);
+        assert_eq!(viewport.history, ["previous user and assistant rows"]);
     }
 
     #[test]

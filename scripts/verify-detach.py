@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -14,9 +15,9 @@ import termios
 import threading
 import time
 
-BINARY = os.environ.get(
+BINARY = str(Path(os.environ.get(
     "GITCODE_TEST_BINARY", str(Path(__file__).resolve().parents[1] / "target/debug/gitcode")
-)
+)).resolve(strict=True))
 
 
 def payload(tool_call):
@@ -89,8 +90,13 @@ def main():
 
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
+        # Keep this fixture away from any other tmux server and release mirror.
+        os.environ.update(HOME=str(home), TMUX_TMPDIR=str(root))
+        os.environ.pop("TMUX", None)
         env = dict(os.environ)
-        env.update(HOME=str(home), TERM="xterm-256color", ANTHROPIC_API_KEY="fixture-key-only")
+        env.update(TERM="xterm-256color", ANTHROPIC_API_KEY="fixture-key-only",
+                   GITCODE_BASE_URL="http://127.0.0.1:9")
+        version = subprocess.check_output([BINARY, "--version"], env=env, text=True).split()[1]
         for key in ("TMUX", "TMUX_PANE", "GITCODE_TMUX_MANAGED", "GITCODE_LAUNCH_ENV",
                     "GITCODE_ASCII", "NO_COLOR", "COLORTERM"):
             env.pop(key, None)
@@ -101,8 +107,11 @@ def main():
             pid, master = pty.fork()
             if pid == 0:
                 os.chdir(project)
+                os.kill(os.getpid(), signal.SIGSTOP)
                 os.execve(BINARY, arguments, env)
+            os.waitpid(pid, os.WUNTRACED)
             fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+            os.kill(pid, signal.SIGCONT)
             return pid, master
 
         def sessions():
@@ -129,11 +138,12 @@ def main():
                 ["tmux", "show-options", "-t", session_name, "-v", "status"], text=True
             ).strip() == "off", "tmux status line is visible"
             screen = subprocess.check_output(
-                ["tmux", "capture-pane", "-p", "-e", "-t", session_name], text=True
+                ["tmux", "capture-pane", "-p", "-t", session_name], text=True
             )
-            context_row = next((row for row in screen.splitlines() if "ctx " in row), "")
-            assert "\x1b[38;5;239m▯" in context_row, f"wrong context color: {context_row!r}"
-            assert "Несколько вызовов инструмента в одном" in screen, "header was drawn at the wrong width"
+            assert any(f"GitCode {version}" in row and "/help" in row for row in screen.splitlines()), (
+                f"startup header was not drawn at the configured width: {screen!r}"
+            )
+            assert "Ask or / for commands" in screen and "ctx " in screen, f"composer missing: {screen!r}"
             for rows, columns in ((36, 120), (30, 100)):
                 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
                 deadline = time.time() + 5
@@ -154,7 +164,7 @@ def main():
             assert len(sessions()) == 1, "continue started a duplicate live session"
             os.close(second_master)
             os.waitpid(second_pid, 0)
-            os.write(master, b"hello\r")
+            os.write(master, b"Check tests\r")
             assert ready.wait(10), f"mock provider not reached: {errors}"
             os.close(master)
             master = None

@@ -4,21 +4,21 @@ use clap::{Parser, Subcommand};
 use gitcode::{
     agent::{Agent, BASE_PROMPT},
     config::{self, Overrides},
-    credentials::{self, Secret},
-    headless::{generate_completions, run_doctor, HeadlessEvent, OutputFormat},
+    credentials::{self, Secret, Source},
+    headless::{
+        generate_completions, parse_stream_json_input, run_doctor_with_source, HeadlessEvent,
+        OutputFormat,
+    },
     logging::Logger,
     mcp::{add_mcp_server, list_mcp_servers, remove_mcp_server, McpServerConfig},
     perm::{Engine, Mode},
-    provider::{
-        canonical::{Message, Role},
-        transport::Client,
-    },
+    provider::canonical::{Message, Role},
     theme::ColorMode,
     tools::Tools,
     usage::{render_cost_short, render_usage_panel, UsageLedger, UsageSummary},
     web_git::GitRepo,
 };
-use std::{collections::BTreeMap, io::IsTerminal, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, io::IsTerminal, path::PathBuf};
 
 mod detach;
 
@@ -94,6 +94,12 @@ enum Commands {
         /// Optional minimum timestamp in Unix milliseconds.
         #[arg(long)]
         since: Option<u64>,
+        /// Limit the report to one recorded session ID.
+        #[arg(long)]
+        session: Option<String>,
+        /// Select a UTC calendar period; JSON defaults to all time.
+        #[arg(long, value_enum)]
+        period: Option<UsagePeriod>,
     },
     /// Manage `.mcp.json` server entries (`list`, `add`, `remove`).
     Mcp {
@@ -106,9 +112,94 @@ enum Commands {
     },
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum UsagePeriod {
+    Today,
+    #[value(name = "7d")]
+    LastWeek,
+    #[value(name = "30d")]
+    LastMonth,
+    All,
+}
+
+impl UsagePeriod {
+    fn summary(self, entries: &[gitcode::usage::UsageEntry], now_ms: u64) -> UsageSummary {
+        let days = match self {
+            Self::Today => 1,
+            Self::LastWeek => 7,
+            Self::LastMonth => 30,
+            Self::All => return UsageSummary::from_entries(entries),
+        };
+        UsageSummary::for_utc_days(entries, now_ms, days)
+    }
+}
+
+async fn run_usage(
+    home: PathBuf,
+    root: PathBuf,
+    json: bool,
+    since: Option<u64>,
+    session: Option<String>,
+    period: Option<UsagePeriod>,
+) -> Result<(), String> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    let entries = tokio::task::spawn_blocking(move || UsageLedger::open(&home)?.entries(since))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|entry| {
+            entry.timestamp_ms <= now_ms
+                && session
+                    .as_deref()
+                    .is_none_or(|session| entry.session_id == session)
+        })
+        .collect::<Vec<_>>();
+    if json {
+        let summary = period.unwrap_or(UsagePeriod::All).summary(&entries, now_ms);
+        println!(
+            "{}",
+            serde_json::to_string(&summary).map_err(|e| e.to_string())?
+        );
+    } else if let Some(period) = period {
+        println!("{}", render_cost_short(&period.summary(&entries, now_ms)));
+    } else {
+        let latest = entries
+            .iter()
+            .filter(|entry| std::path::Path::new(&entry.project) == root)
+            .max_by_key(|entry| entry.timestamp_ms)
+            .map(|entry| entry.session_id.as_str());
+        let shown_session = if let Some(id) = session.as_deref() {
+            println!("Session filter: {id}");
+            Some(id)
+        } else if let Some(id) = latest {
+            println!("Latest matching session in this workspace: {id}");
+            Some(id)
+        } else {
+            println!("No matching session recorded in this workspace.");
+            None
+        };
+        for line in render_usage_panel(
+            &entries,
+            shown_session.unwrap_or_default(),
+            now_ms,
+            ColorMode::None,
+        ) {
+            if shown_session.is_some() || !line.starts_with("Current session:") {
+                println!("{line}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     if let Err(error) = detach::restore_environment() {
-        eprintln!("Ошибка: {error}");
+        eprintln!("Error: {error}");
         std::process::exit(1);
     }
     async_main();
@@ -117,7 +208,7 @@ fn main() {
 #[tokio::main]
 async fn async_main() {
     if let Err(error) = logged_run().await {
-        eprintln!("Ошибка: {error}");
+        eprintln!("Error: {error}");
         std::process::exit(1);
     }
 }
@@ -142,20 +233,20 @@ async fn logged_run() -> Result<(), String> {
         return Ok(());
     }
     let home = gitcode::platform::home_dir()
-        .ok_or("не удалось определить домашний каталог (HOME или USERPROFILE)")?;
+        .ok_or("Could not locate the home directory (HOME or USERPROFILE)")?;
     let mut logger = tokio::task::spawn_blocking(move || {
         let directory = home.join(".gitcode");
-        std::fs::create_dir_all(&directory).map_err(|_| "не удалось создать каталог журнала")?;
+        std::fs::create_dir_all(&directory).map_err(|_| "Could not create the log directory")?;
         let metadata = std::fs::symlink_metadata(&directory)
-            .map_err(|_| "не удалось проверить каталог журнала")?;
+            .map_err(|_| "Could not inspect the log directory")?;
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err("каталог журнала должен быть обычным каталогом".to_owned());
+            return Err("The log path must be a regular directory".to_owned());
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
-                .map_err(|_| "не удалось защитить каталог журнала")?;
+                .map_err(|_| "Could not secure the log directory")?;
         }
         let secrets = std::env::vars()
             .filter(|(key, _)| {
@@ -168,14 +259,14 @@ async fn logged_run() -> Result<(), String> {
             .map(|(_, value)| Secret::new(value))
             .collect();
         let mut logger = Logger::open(&directory.join("gitcode.log"), secrets)
-            .map_err(|_| "не удалось открыть журнал")?;
+            .map_err(|_| "Could not open the log")?;
         logger
             .record("info", "application started")
-            .map_err(|_| "не удалось записать журнал")?;
+            .map_err(|_| "Could not write to the log")?;
         Ok::<_, String>(logger)
     })
     .await
-    .map_err(|_| "не удалось запустить журнал")??;
+    .map_err(|_| "Could not start logging")??;
     let result = run(cli, &mut logger).await;
     tokio::task::spawn_blocking(move || {
         let result = result.map_err(|message| logger.redact(&message));
@@ -185,17 +276,45 @@ async fn logged_run() -> Result<(), String> {
         };
         logger
             .record(level, message)
-            .map_err(|_| "не удалось записать журнал")?;
+            .map_err(|_| "Could not write to the log")?;
         result
     })
     .await
-    .map_err(|_| "не удалось завершить журнал")?
+    .map_err(|_| "Could not finish logging")?
+}
+
+async fn run_headless_turn(
+    agent: &mut Agent,
+    history: Vec<Message>,
+    progress: Option<&tokio::sync::mpsc::Sender<gitcode::provider::canonical::Event>>,
+    checkpoint: &gitcode::agent::TurnCheckpoint,
+) -> (Result<gitcode::agent::Outcome, String>, bool) {
+    let run = agent.run_with_checkpoint(history, progress, Some(checkpoint));
+    tokio::pin!(run);
+    tokio::select! {
+        biased;
+        outcome = &mut run => (outcome, false),
+        signal = tokio::signal::ctrl_c() => match signal {
+            Ok(()) => (Err("turn interrupted by operator".into()), true),
+            Err(_) => (run.await, false),
+        },
+    }
 }
 
 async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
-    let root = std::env::current_dir().map_err(|_| "не удалось определить рабочий каталог")?;
+    let root = std::env::current_dir().map_err(|_| "Could not determine the working directory")?;
     let home = gitcode::platform::home_dir()
-        .ok_or("не удалось определить домашний каталог (HOME или USERPROFILE)")?;
+        .ok_or("Could not locate the home directory (HOME or USERPROFILE)")?;
+    if let Some(Commands::Usage {
+        json,
+        since,
+        session,
+        period,
+    }) = &cli.command
+    {
+        // The local ledger doesn't need provider configuration or credentials.
+        return run_usage(home, root, *json, *since, session.clone(), *period).await;
+    }
     let env: BTreeMap<String, String> = std::env::vars().collect();
     let mut overrides = Overrides::new();
     if let Some(model) = cli.model.clone() {
@@ -211,39 +330,50 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
         config::load(&config_home, &config_root, &config_env, &overrides)
     })
     .await
-    .map_err(|_| "не удалось загрузить конфигурацию")?;
-    if let Some(name) = cli.provider.as_deref() {
-        let preset = gitcode::provider::registry::presets()
-            .into_iter()
-            .find(|preset| preset.name == name)
-            .ok_or_else(|| format!("неизвестный провайдер: {name}"))?;
-        if let Ok(config) = &mut config_res {
-            config.provider.name = preset.name.into();
-            config.provider.base_url = preset.base_url.into();
-            config.provider.protocol = preset.protocol;
-            config.provider.api_key_env = preset.key_env.into();
+    .map_err(|_| "Could not load configuration")?;
+    if let Ok(config) = &mut config_res {
+        if let Some(name) = cli.provider.as_deref() {
+            if let Some(profile) = config.providers.iter().find(|profile| profile.name == name) {
+                config.provider = profile.clone();
+            } else {
+                let preset = gitcode::provider::registry::presets()
+                    .into_iter()
+                    .find(|preset| preset.name == name)
+                    .ok_or_else(|| format!("Unknown provider: {name}"))?;
+                config.provider = config::Provider {
+                    name: preset.name.into(),
+                    base_url: preset.base_url.into(),
+                    protocol: preset.protocol,
+                    api_key_env: preset.key_env.into(),
+                    ..config::Provider::default()
+                };
+            }
         }
-    }
-    if let Ok(config) = &config_res {
+        if let Some(url) = cli.base_url.as_ref() {
+            config.provider.base_url.clone_from(url);
+        }
+        if let Some(protocol) = cli.protocol.as_deref() {
+            config.provider.protocol = match protocol {
+                "openai-chat" => config::Protocol::OpenaiChat,
+                "openai-responses" => config::Protocol::OpenaiResponses,
+                _ => config::Protocol::Anthropic,
+            };
+        }
         gitcode::theme::set_active(config.theme);
     }
-    let secret = if let Ok(cfg) = &config_res {
+    let access = if let Ok(cfg) = &config_res {
         let home = home.clone();
         let key_env = cfg.provider.api_key_env.clone();
         let env = env.clone();
-        if key_env.is_empty() {
-            None
-        } else {
-            tokio::task::spawn_blocking(move || credentials::resolve(&home, &key_env, &env))
-                .await
-                .map_err(|_| "не удалось загрузить ключ провайдера")?
-                .map_err(|_| "не удалось прочитать приватный ключ провайдера")?
-        }
+        tokio::task::spawn_blocking(move || credentials::resolve_with_source(&home, &key_env, &env))
+            .await
+            .map_err(|_| "Could not load the provider key")?
+            .map_err(|_| "Could not read the private provider key")
     } else {
-        None
+        Ok((None, Source::Missing))
     };
-    if let Some(secret) = &secret {
-        logger.add_secret(Secret::new(secret.expose().to_owned()));
+    if let Ok((Some(secret), _)) = &access {
+        logger.add_secret(secret.clone());
     }
 
     if let Some(cmd) = &cli.command {
@@ -254,14 +384,13 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
                 return Ok(());
             }
             Commands::Doctor { json } => {
-                let (cfg_ok, has_key) = match &config_res {
-                    Ok(cfg) => (
-                        cfg.validate(std::path::Path::new("CLI")).is_ok(),
-                        secret.is_some(),
-                    ),
-                    Err(_) => (false, false),
-                };
-                let report = run_doctor(&root, cfg_ok, has_key);
+                let cfg_ok = config_res
+                    .as_ref()
+                    .is_ok_and(|config| config.validate(std::path::Path::new("CLI")).is_ok());
+                let source = access
+                    .as_ref()
+                    .map_or(Source::Unreadable, |(_, source)| *source);
+                let report = run_doctor_with_source(&root, cfg_ok, source);
                 if *json {
                     println!(
                         "{}",
@@ -275,27 +404,7 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
                 }
                 return Ok(());
             }
-            Commands::Usage { json, since } => {
-                let ledger = UsageLedger::open(&home).map_err(|e| e.to_string())?;
-                let entries = ledger.entries(*since).map_err(|e| e.to_string())?;
-                if *json {
-                    let summary = UsageSummary::from_entries(&entries);
-                    println!(
-                        "{}",
-                        serde_json::to_string(&summary).map_err(|e| e.to_string())?
-                    );
-                } else {
-                    let lines = render_usage_panel(&entries, "current", 0, ColorMode::None);
-                    for line in lines {
-                        println!("{line}");
-                    }
-                    println!(
-                        "{}",
-                        render_cost_short(&UsageSummary::from_entries(&entries))
-                    );
-                }
-                return Ok(());
-            }
+            Commands::Usage { .. } => unreachable!("usage handled before provider setup"),
             Commands::Mcp {
                 action,
                 name,
@@ -309,8 +418,8 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
                         }
                     }
                     "add" => {
-                        let srv = name.as_deref().ok_or("укажите имя MCP-сервера")?;
-                        let tgt = target.as_deref().ok_or("укажите команду или URL")?;
+                        let srv = name.as_deref().ok_or("Specify an MCP server name")?;
+                        let tgt = target.as_deref().ok_or("Specify a command or URL")?;
                         let cfg = if tgt.starts_with("http://") || tgt.starts_with("https://") {
                             McpServerConfig::Http {
                                 url: tgt.to_owned(),
@@ -326,10 +435,10 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
                         add_mcp_server(&mcp_path, srv, cfg)?;
                     }
                     "remove" => {
-                        let srv = name.as_deref().ok_or("укажите имя MCP-сервера")?;
+                        let srv = name.as_deref().ok_or("Specify an MCP server name")?;
                         remove_mcp_server(&mcp_path, srv)?;
                     }
-                    other => return Err(format!("неизвестное действие mcp `{other}`")),
+                    other => return Err(format!("Unknown MCP action `{other}`")),
                 }
                 return Ok(());
             }
@@ -348,33 +457,27 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
         );
     }
     let mut config = config_res.map_err(|e| e.to_string())?;
+    let (secret, _) = access?;
     let plugin_home = home.clone();
     let enabled_plugins = config.plugins.clone();
     let plugin_hooks =
         tokio::task::spawn_blocking(move || gitcode::plugins::load(&plugin_home, &enabled_plugins))
             .await
-            .map_err(|_| "не удалось загрузить плагины")?
-            .map_err(|e| format!("не удалось загрузить плагины: {e}"))?;
+            .map_err(|_| "Could not load plugins")?
+            .map_err(|e| format!("Could not load plugins: {e}"))?;
     config.hooks.extend(plugin_hooks);
     config
         .validate(std::path::Path::new("enabled plugins"))
         .map_err(|e| e.to_string())?;
 
-    if let Some(url) = cli.base_url {
-        config.provider.base_url = url;
-    }
-    if let Some(protocol) = cli.protocol {
-        config.provider.protocol = match protocol.as_str() {
-            "openai-chat" => config::Protocol::OpenaiChat,
-            "openai-responses" => config::Protocol::OpenaiResponses,
-            _ => config::Protocol::Anthropic,
-        };
-    }
     if cli.model.is_none() && !env.contains_key("GITCODE_MODEL") {
+        if let Some(model) = config.provider.model.as_ref() {
+            config.model.clone_from(model);
+        }
         match gitcode::model_preferences::get(&home, &config.provider) {
             Ok(Some(model)) => config.model = model,
             Ok(None) => {}
-            Err(error) => eprintln!("Не удалось загрузить сохранённую модель: {error}"),
+            Err(error) => eprintln!("Could not load the saved model: {error}"),
         }
     }
     let mut prompt = match cli.command {
@@ -397,17 +500,7 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
             return Err("stdin exceeds 8 MiB".into());
         }
         let text = if cli.input_format == "stream-json" {
-            let mut parts = Vec::new();
-            for line in input.lines().filter(|line| !line.trim().is_empty()) {
-                let value: serde_json::Value =
-                    serde_json::from_str(line).map_err(|_| "invalid stdin JSON")?;
-                let text = value["text"]
-                    .as_str()
-                    .or_else(|| value["message"]["content"].as_str())
-                    .ok_or("stdin event requires text or message.content string")?;
-                parts.push(text.to_owned());
-            }
-            parts.join("\n")
+            parse_stream_json_input(&input)?.join("\n")
         } else {
             input
         };
@@ -418,15 +511,7 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
     config
         .validate(std::path::Path::new("CLI"))
         .map_err(|e| e.to_string())?;
-    let bearer = config.provider.protocol != config::Protocol::Anthropic;
-    let mut client = Client::with_protocol(
-        &config.provider.base_url,
-        secret,
-        bearer,
-        Duration::from_secs(config.provider.timeout_seconds),
-        config.provider.protocol,
-    )?;
-    client.set_prompt_cache(config.provider.prompt_cache);
+    let mut client = config.provider.client(secret.clone())?;
     gitcode::effort_preferences::apply(&mut client, &home, &config.model)
         .map_err(|e| format!("cannot load reasoning effort: {e}"))?;
     let mode = if cli.dangerously_skip_permissions {
@@ -441,6 +526,12 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
     let additional_roots = engine.additional_roots.clone();
     let mut tools = Tools::with_shell(engine, &config.shell)?;
     tools.set_hooks(config.hooks.clone());
+    if let Ok(mut memory) = gitcode::memory::Memory::open(&home, &root) {
+        if let Some(secret) = secret {
+            memory.add_secret(secret);
+        }
+        tools.set_memory(memory);
+    }
     let shell = tools.shell()?;
     let mut system = cli.system_prompt.unwrap_or_else(|| BASE_PROMPT.into());
     system.push_str(&format!(
@@ -470,25 +561,20 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
     let continue_session = cli.continue_session;
     let (store, session) = tokio::task::spawn_blocking(move || {
         let store = gitcode::session::store::SessionStore::open(&session_home, &session_root)?;
-        let id = if let Some(id) = resume_id {
-            Some(id)
+        let session = if let Some(id) = resume_id {
+            store.resume(&id)?
         } else if continue_session {
-            Some(
-                store
-                    .list_nonempty()?
-                    .first()
-                    .ok_or_else(|| {
-                        std::io::Error::new(std::io::ErrorKind::NotFound, "no session to continue")
-                    })?
-                    .id
-                    .clone(),
-            )
+            let listing = store.resumable()?;
+            let latest = listing.sessions.first().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "no session to continue")
+            })?;
+            let session = store.resume(&latest.id)?;
+            if let Some(warning) = listing.warning() {
+                eprintln!("{warning}. Continuing session {}.", session.id);
+            }
+            session
         } else {
-            None
-        };
-        let session = match id {
-            Some(id) => store.resume(&id)?,
-            None => store.create("gitcode session", None)?,
+            store.create_auto(None)?
         };
         Ok::<_, std::io::Error>((store, session))
     })
@@ -540,6 +626,22 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
     }
     if let Some(prompt) = prompt {
         let format = OutputFormat::parse(&cli.output_format)?;
+        let emit = |event: HeadlessEvent| -> Result<(), String> {
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{}", event.to_jsonl()?).map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())
+        };
+        let mut history = session.messages.clone();
+        history.push(Message::text(Role::User, prompt));
+        let committed = history.len();
+        let writer = store.clone();
+        let id = session.id.clone();
+        let prompt = history.last().cloned().ok_or("missing prompt")?;
+        tokio::task::spawn_blocking(move || writer.append(&id, &prompt))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
         if format == OutputFormat::StreamJson {
             let init = HeadlessEvent::Init {
                 session_id: session.id.clone(),
@@ -547,19 +649,15 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
                 provider: config.provider.name.clone(),
                 tools: Tools::definitions().into_iter().map(|d| d.name).collect(),
             };
-            println!("{}", init.to_jsonl()?);
+            emit(init)?;
         }
-        let committed = session.messages.len();
-        let mut history = session.messages.clone();
-        history.push(Message::text(Role::User, prompt));
         let checkpoint = gitcode::agent::TurnCheckpoint::new(history.clone());
         let started = std::time::Instant::now();
-        let (result, partial) = if format == OutputFormat::StreamJson {
+        let (result, partial, interrupted) = if format == OutputFormat::StreamJson {
             let (sender, mut receiver) = tokio::sync::mpsc::channel(256);
             let running = async {
-                let result = agent
-                    .run_with_checkpoint(history, Some(&sender), Some(&checkpoint))
-                    .await;
+                let result =
+                    run_headless_turn(&mut agent, history, Some(&sender), &checkpoint).await;
                 drop(sender);
                 result
             };
@@ -574,38 +672,55 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
                         gitcode::provider::canonical::Event::ThinkingDelta { text } => {
                             Some(HeadlessEvent::ThinkingDelta { text })
                         }
+                        gitcode::provider::canonical::Event::ToolStarted { id, name, input } => {
+                            Some(HeadlessEvent::ToolUse { id, name, input })
+                        }
+                        gitcode::provider::canonical::Event::ToolFinished {
+                            id,
+                            output,
+                            is_error,
+                            ..
+                        } => Some(HeadlessEvent::ToolResult {
+                            tool_use_id: id,
+                            content: output,
+                            is_error,
+                        }),
+                        gitcode::provider::canonical::Event::RetryNotice { .. }
+                        | gitcode::provider::canonical::Event::ResponseCommitted { .. } => {
+                            // Only the active attempt's unconfirmed tail can be
+                            // recovered. Prior accepted replies are in the checkpoint.
+                            partial.clear();
+                            None
+                        }
                         _ => None,
                     };
                     if let Some(event) = event {
-                        use std::io::Write;
-                        println!("{}", event.to_jsonl()?);
-                        std::io::stdout().flush().map_err(|e| e.to_string())?;
+                        emit(event)?;
                     }
                 }
                 Ok::<_, String>(partial)
             };
-            let (result, emitted) = tokio::join!(running, output);
-            (result, emitted?)
+            let ((result, interrupted), emitted) = tokio::join!(running, output);
+            (result, emitted?, interrupted)
         } else {
-            (
-                agent
-                    .run_with_checkpoint(history, None, Some(&checkpoint))
-                    .await,
-                String::new(),
-            )
+            let (result, interrupted) =
+                run_headless_turn(&mut agent, history, None, &checkpoint).await;
+            (result, String::new(), interrupted)
         };
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(error) => {
-                let recovered = checkpoint.failed(&partial);
+                let recovered = if interrupted {
+                    checkpoint.interrupted(&partial)
+                } else {
+                    checkpoint.failed(&partial)
+                };
                 let appended = recovered[committed..].to_vec();
                 let compacted = agent.compaction.snapshot(&recovered).ok().flatten();
                 let id = session.id.clone();
                 let store = store.clone();
                 tokio::task::spawn_blocking(move || {
-                    for message in appended {
-                        store.append(&id, &message)?;
-                    }
+                    store.append_many(&id, &appended)?;
                     if let Some(data) = compacted {
                         let _ = store.save_compaction(&id, &data);
                     }
@@ -614,6 +729,12 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
+                if matches!(format, OutputFormat::Json | OutputFormat::StreamJson) {
+                    emit(HeadlessEvent::Error {
+                        error: logger.redact(&error),
+                        duration_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                    })?;
+                }
                 return Err(error);
             }
         };
@@ -626,19 +747,20 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
         let request_usage = outcome.request_usage.clone();
         let compacted = agent.compaction.snapshot(&outcome.messages).ok().flatten();
         tokio::task::spawn_blocking(move || {
-            gitcode::usage::record_turn(
+            store.append_many(&id, &appended)?;
+            if let Some(data) = compacted {
+                let _ = store.save_compaction(&id, &data);
+            }
+            // A usage ledger failure must not discard a successful response.
+            if let Err(error) = gitcode::usage::record_turn(
                 &ledger_home,
                 &id,
                 &ledger_root,
                 &ledger_provider,
                 &ledger_model,
                 &request_usage,
-            )?;
-            for message in appended {
-                store.append(&id, &message)?;
-            }
-            if let Some(data) = compacted {
-                let _ = store.save_compaction(&id, &data);
+            ) {
+                eprintln!("Could not save usage statistics: {error}");
             }
             Ok::<_, std::io::Error>(())
         })
@@ -655,12 +777,12 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
                     duration_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                     is_error: false,
                 };
-                println!("{}", res.to_jsonl()?);
+                emit(res)?;
             }
         }
     } else {
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-            return Err("интерактивный режим требует терминал; используйте -p \"запрос\"".into());
+            return Err("Interactive mode requires a terminal. Use -p \"prompt\" instead".into());
         }
         let cwd = root.display().to_string();
         let permission = match mode {
@@ -685,6 +807,7 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
                 model: &config.model,
                 provider: &config.provider.name,
                 model_provider: &config.provider,
+                provider_profiles: &config.providers,
                 cwd: &cwd,
                 branch: &branch,
                 permission,

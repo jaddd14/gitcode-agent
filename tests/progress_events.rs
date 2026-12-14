@@ -156,7 +156,8 @@ async fn tool_lifecycle(with_progress: bool, closed_progress: bool) {
     let calls = json!([
         {"index":0,"id":"shell_1","type":"function","function":{"name":"Bash","arguments":json!({"command":"sleep 0.2; printf verified"}).to_string()}},
         {"index":1,"id":"read_1","type":"function","function":{"name":"Read","arguments":json!({"path":"example.txt"}).to_string()}},
-        {"index":2,"id":"write_1","type":"function","function":{"name":"Write","arguments":json!({"path":"denied.txt","content":"must not be written"}).to_string()}}
+        {"index":2,"id":"read_2","type":"function","function":{"name":"Read","arguments":json!({"path":"example.txt"}).to_string()}},
+        {"index":3,"id":"write_1","type":"function","function":{"name":"Write","arguments":json!({"path":"denied.txt","content":"must not be written"}).to_string()}}
     ]);
     let server = tokio::spawn(async move {
         for body in [completion(calls), completion(json!([]))] {
@@ -230,7 +231,7 @@ async fn tool_lifecycle(with_progress: bool, closed_progress: bool) {
         assert_eq!(contexts[0].1, 200_000);
         assert!(contexts[0].0 > 0);
         assert!(contexts[1].0 > contexts[0].0);
-        assert_eq!(lifecycle.len(), 6);
+        assert_eq!(lifecycle.len(), 8);
         let results: Vec<_> = outcome
             .messages
             .iter()
@@ -248,8 +249,31 @@ async fn tool_lifecycle(with_progress: bool, closed_progress: bool) {
                 }
             })
             .collect();
-        for (index, pair) in lifecycle.as_chunks::<2>().0.iter().enumerate() {
-            let Event::ToolStarted { id, name, input } = &pair[0] else {
+        assert!(matches!(&lifecycle[2..6], [
+            Event::ToolStarted { id: a, .. },
+            Event::ToolStarted { id: b, .. },
+            Event::ToolFinished { id: c, .. },
+            Event::ToolFinished { id: d, .. },
+        ] if a == "read_1" && b == "read_2" && c == a && d == b));
+        for (index, (call_id, text, failed)) in results.into_iter().enumerate() {
+            let start = lifecycle
+                .iter()
+                .position(|event| {
+                    matches!(event,
+                        Event::ToolStarted { id, .. } if id == call_id
+                    )
+                })
+                .unwrap();
+            let finish = lifecycle
+                .iter()
+                .position(|event| {
+                    matches!(event,
+                        Event::ToolFinished { id, .. } if id == call_id
+                    )
+                })
+                .unwrap();
+            assert!(start < finish);
+            let Event::ToolStarted { id, name, input } = &lifecycle[start] else {
                 panic!("missing start")
             };
             let Event::ToolFinished {
@@ -258,26 +282,29 @@ async fn tool_lifecycle(with_progress: bool, closed_progress: bool) {
                 output,
                 is_error,
                 duration_ms,
-            } = &pair[1]
+            } = &lifecycle[finish]
             else {
                 panic!("missing finish")
             };
             assert_eq!((id, name), (finished_id, finished_name));
-            assert_eq!((id, output, is_error), results[index]);
-            assert_eq!(*is_error, index == 2);
+            assert_eq!((id, output, is_error), (call_id, text, failed));
+            assert_eq!(*is_error, index == 3);
             match index {
                 0 => {
                     assert_eq!(input["command"], "sleep 0.2; printf verified");
                     assert!(output.contains("verified"));
                     assert!(*duration_ms >= 150);
                 }
-                1 => assert!(output.contains("workspace content")),
-                2 => assert!(output.contains("approval")),
+                1 | 2 => assert!(output.contains("workspace content")),
+                3 => assert!(output.contains("approval")),
                 _ => unreachable!(),
             }
-            let encoded = serde_json::to_value(&pair[1]).unwrap();
+            let encoded = serde_json::to_value(&lifecycle[finish]).unwrap();
             assert_eq!(encoded["type"], "tool_finished");
-            assert_eq!(serde_json::from_value::<Event>(encoded).unwrap(), pair[1]);
+            assert_eq!(
+                serde_json::from_value::<Event>(encoded).unwrap(),
+                lifecycle[finish]
+            );
         }
     }
     server.await.unwrap();

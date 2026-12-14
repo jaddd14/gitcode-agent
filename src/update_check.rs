@@ -134,18 +134,18 @@ async fn published_version(base: &str) -> Result<String, String> {
         .await
         .map_err(|e| e.to_string())?;
     if bytes.len() > 64 * 1024 {
-        return Err("Некорректный latest.json".into());
+        return Err("Invalid latest.json".into());
     }
     #[derive(Deserialize)]
     struct Manifest {
         version: String,
     }
     let manifest: Manifest =
-        serde_json::from_slice(&bytes).map_err(|e| format!("Некорректный latest.json: {e}"))?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid latest.json: {e}"))?;
     let version = manifest.version.trim_start_matches('v').to_owned();
     is_version(&version)
         .then_some(version)
-        .ok_or_else(|| "Некорректная версия релиза".into())
+        .ok_or_else(|| "Invalid release version".into())
 }
 
 /// Return the banner version and schedule a refresh when the cache is stale.

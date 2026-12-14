@@ -174,7 +174,7 @@ fn prompt_chrome_and_text_are_colored_independently() {
                     let expected = if input.is_empty() {
                         Some(theme.placeholder)
                     } else if input.starts_with('/') {
-                        Some(theme.rose)
+                        Some(Rgb(255, 159, 93))
                     } else {
                         None
                     };

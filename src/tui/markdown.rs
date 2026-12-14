@@ -10,7 +10,7 @@
 //! This is deliberately not CommonMark: blocks are physical lines, tables use
 //! equal-width columns, and fenced code has a flat color, not syntax highlighting.
 
-use crate::theme::{default_foreground, foreground, ColorMode, Theme};
+use crate::theme::{foreground, ColorMode, Theme};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -23,12 +23,18 @@ pub enum Role {
     Bold,
     /// Emphasized inline text.
     Italic,
-    /// Heading text.
+    /// Primary section heading or table header.
     Heading,
+    /// Secondary section heading.
+    Subheading,
     /// List or quote marker.
     Marker,
-    /// Inline or fenced code.
+    /// Inline code.
     Code,
+    /// Literal code in a fenced block.
+    BlockCode,
+    /// Language annotation on a fenced block.
+    CodeLabel,
     /// Visible link label and destination (never an OSC hyperlink).
     Link,
     /// Table structure or fence annotation.
@@ -76,6 +82,8 @@ pub struct Line {
     pub kind: Kind,
     /// Structural prefix, repeated as spaces on wrapped continuations.
     pub prefix: String,
+    /// A major heading follows prose without a source separator.
+    pub gap_before: bool,
     /// Inline content (empty for tables).
     pub spans: Vec<Span>,
     /// Table cells, each containing inline spans.
@@ -167,6 +175,7 @@ pub struct Markdown {
     fence: Option<(char, usize)>,
     table_columns: Option<usize>,
     pending_continuation: bool,
+    section_gap_pending: bool,
 }
 impl Markdown {
     /// Construct an empty parser; no terminal or filesystem access is performed.
@@ -245,7 +254,8 @@ impl Markdown {
                 !trimmed.starts_with(['#', '>', '`', '~']) && list_item(trimmed).is_none()
             })
         {
-            let all = wrap_prose(&inline(&self.pending), width);
+            let measure = prose_measure(width);
+            let all = wrap_prose(&inline(&self.pending), measure);
             let available = all.len().saturating_sub(target.max(1));
             let mut best = None;
             for (index, part) in self.pending.split_word_bound_indices() {
@@ -255,7 +265,7 @@ impl Markdown {
                 if !inline_complete(&self.pending[..index]) {
                     continue;
                 }
-                let prefix = wrap_prose(&inline(&self.pending[..index]), width);
+                let prefix = wrap_prose(&inline(&self.pending[..index]), measure);
                 if prefix.len() > available {
                     break;
                 }
@@ -288,6 +298,7 @@ impl Markdown {
             fence: self.fence,
             table_columns: self.table_columns,
             pending_continuation: self.pending_continuation,
+            section_gap_pending: self.section_gap_pending,
             ..Self::default()
         };
         // A provisional table delimiter may reclassify the last committed line.
@@ -333,7 +344,7 @@ impl Markdown {
                 self.fence = None;
                 self.add(Kind::Fence, "", vec![], vec![]);
             } else {
-                self.add(Kind::Code, "", vec![span(text, Role::Code)], vec![]);
+                self.add(Kind::Code, "", vec![span(text, Role::BlockCode)], vec![]);
             }
             return;
         }
@@ -346,7 +357,7 @@ impl Markdown {
                     self.add(
                         Kind::Fence,
                         "",
-                        vec![span(trimmed[run..].trim(), Role::Muted)],
+                        vec![span(trimmed[run..].trim(), Role::CodeLabel)],
                         vec![],
                     );
                     return;
@@ -399,12 +410,27 @@ impl Markdown {
                 && (trimmed.len() == hashes || trimmed[hashes..].starts_with(' '))
             {
                 let body = trimmed[hashes..].trim();
-                self.add(
-                    Kind::Heading(hashes as u8),
-                    "",
-                    vec![span(body, Role::Heading)],
-                    vec![],
-                );
+                let without_closing = body.trim_end_matches('#');
+                let body = if without_closing.ends_with(' ') {
+                    without_closing.trim_end()
+                } else {
+                    body
+                };
+                let role = if hashes <= 2 {
+                    Role::Heading
+                } else {
+                    Role::Subheading
+                };
+                let spans = inline(body)
+                    .into_iter()
+                    .map(|mut span| {
+                        if matches!(span.role, Role::Text | Role::Bold | Role::Italic) {
+                            span.role = role;
+                        }
+                        span
+                    })
+                    .collect();
+                self.add(Kind::Heading(hashes as u8), "", spans, vec![]);
                 return;
             }
             if let Some(body) = trimmed.strip_prefix('>') {
@@ -437,9 +463,22 @@ impl Markdown {
         {
             return;
         }
+        let gap_before = matches!(kind, Kind::Heading(1 | 2))
+            && self.section_gap_pending
+            && spans.iter().any(|span| !span.text.is_empty());
+        self.section_gap_pending = matches!(
+            kind,
+            Kind::Paragraph
+                | Kind::List
+                | Kind::Quote
+                | Kind::TableHeader
+                | Kind::TableRow
+                | Kind::TableRule
+        );
         self.lines.push(Line {
             kind,
             prefix: prefix.to_owned(),
+            gap_before,
             spans,
             cells,
         });
@@ -469,66 +508,103 @@ fn list_item(text: &str) -> Option<(String, &str)> {
     None
 }
 
+fn emphasis_at(text: &str) -> Option<(&'static str, Role)> {
+    [
+        ("**", Role::Bold),
+        ("__", Role::Bold),
+        ("*", Role::Italic),
+        ("_", Role::Italic),
+    ]
+    .into_iter()
+    .find(|(delimiter, _)| text.starts_with(delimiter))
+}
+
+fn code_span(text: &str) -> Option<(&str, &str)> {
+    if !text.starts_with('`') {
+        return None;
+    }
+    let run = text.bytes().take_while(|b| *b == b'`').count();
+    let end = text[run..].find(&text[..run])?;
+    Some((&text[run..run + end], &text[run + end + run..]))
+}
+
+// A literal code span may itself contain asterisks or underscores. Do not
+// let its content close the surrounding emphasis.
+fn emphasis_end(body: &str, delimiter: &str, allow_literal_ticks: bool) -> Option<usize> {
+    let first = if delimiter.starts_with('_') { '_' } else { '*' };
+    let mut remaining = body;
+    while let Some(skip) = remaining.find([first, '`']) {
+        remaining = &remaining[skip..];
+        if remaining.starts_with('`') {
+            if let Some((_, tail)) = code_span(remaining) {
+                remaining = tail;
+                continue;
+            }
+            if !allow_literal_ticks {
+                return None;
+            }
+        } else if let Some(tail) = remaining.strip_prefix(delimiter) {
+            let at = body.len() - remaining.len();
+            if at > 0
+                && (first != '_'
+                    || !tail
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_'))
+            {
+                return Some(at);
+            }
+            remaining = tail;
+            continue;
+        }
+        remaining = &remaining[1..];
+    }
+    None
+}
+
 pub(super) fn inline(text: &str) -> Vec<Span> {
+    inline_spans(text, Role::Text)
+}
+
+fn inline_spans(text: &str, text_role: Role) -> Vec<Span> {
     let mut out = Vec::new();
     let mut plain = String::new();
     let mut remaining = text;
     while !remaining.is_empty() {
-        let emphasis = if remaining.starts_with("**") {
-            Some(("**", Role::Bold))
-        } else if remaining.starts_with("__") {
-            Some(("__", Role::Bold))
-        } else if remaining.starts_with('*') {
-            Some(("*", Role::Italic))
-        } else if remaining.starts_with('_') {
-            Some(("_", Role::Italic))
-        } else {
-            None
-        };
-        if let Some((delimiter, role)) = emphasis {
+        // Inside emphasis only recognize code, not recursive emphasis or links.
+        if let Some((delimiter, role)) = (text_role == Role::Text)
+            .then(|| emphasis_at(remaining))
+            .flatten()
+        {
             let start = delimiter.len();
             let previous = text[..text.len() - remaining.len()].chars().next_back();
             let underscore_can_open = !delimiter.starts_with('_')
                 || !previous.is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
             let end = underscore_can_open
-                .then(|| {
-                    remaining[start..]
-                        .match_indices(delimiter)
-                        .find_map(|(end, _)| {
-                            let next = remaining[start + end + start..].chars().next();
-                            (end > 0
-                                && (!delimiter.starts_with('_')
-                                    || !next.is_some_and(|ch| ch.is_alphanumeric() || ch == '_')))
-                            .then_some(end)
-                        })
-                })
+                .then(|| emphasis_end(&remaining[start..], delimiter, true))
                 .flatten();
             if let Some(end) = end {
                 if !plain.is_empty() {
-                    out.push(span(&std::mem::take(&mut plain), Role::Text));
+                    out.push(span(&std::mem::take(&mut plain), text_role));
                 }
-                out.push(span(&remaining[start..start + end], role));
+                out.extend(inline_spans(&remaining[start..start + end], role));
                 remaining = &remaining[start + end + start..];
                 continue;
             }
         }
-        if remaining.starts_with('`') {
-            let run = remaining.bytes().take_while(|b| *b == b'`').count();
-            let delimiter = &remaining[..run];
-            if let Some(end) = remaining[run..].find(delimiter) {
-                if !plain.is_empty() {
-                    out.push(span(&std::mem::take(&mut plain), Role::Text));
-                }
-                out.push(span(&remaining[run..run + end], Role::Code));
-                remaining = &remaining[run + end + run..];
-                continue;
+        if let Some((code, tail)) = code_span(remaining) {
+            if !plain.is_empty() {
+                out.push(span(&std::mem::take(&mut plain), text_role));
             }
+            out.push(span(code, Role::Code));
+            remaining = tail;
+            continue;
         }
-        if remaining.starts_with('[') {
+        if text_role == Role::Text && remaining.starts_with('[') {
             if let Some(label_end) = remaining.find("](") {
                 if let Some(end) = remaining[label_end + 2..].find(')') {
                     if !plain.is_empty() {
-                        out.push(span(&std::mem::take(&mut plain), Role::Text));
+                        out.push(span(&std::mem::take(&mut plain), text_role));
                     }
                     let label = &remaining[1..label_end];
                     let url = &remaining[label_end + 2..label_end + 2 + end];
@@ -544,7 +620,7 @@ pub(super) fn inline(text: &str) -> Vec<Span> {
         }
     }
     if !plain.is_empty() {
-        out.push(span(&plain, Role::Text));
+        out.push(span(&plain, text_role));
     }
     out
 }
@@ -552,29 +628,17 @@ pub(super) fn inline(text: &str) -> Vec<Span> {
 // A streamed prefix cannot be finalized while a delimiter may still close.
 fn inline_complete(mut text: &str) -> bool {
     while !text.is_empty() {
-        let delimiter = if text.starts_with("**") {
-            Some("**")
-        } else if text.starts_with("__") {
-            Some("__")
-        } else if text.starts_with('*') {
-            Some("*")
-        } else if text.starts_with('_') {
-            Some("_")
-        } else {
-            None
-        };
-        if let Some(delimiter) = delimiter {
+        if let Some((delimiter, _)) = emphasis_at(text) {
             let start = delimiter.len();
-            let Some(end) = text[start..].find(delimiter).filter(|end| *end > 0) else {
+            let Some(end) = emphasis_end(&text[start..], delimiter, false) else {
                 return false;
             };
             text = &text[start + end + start..];
         } else if text.starts_with('`') {
-            let run = text.bytes().take_while(|b| *b == b'`').count();
-            let Some(end) = text[run..].find(&text[..run]) else {
+            let Some((_, tail)) = code_span(text) else {
                 return false;
             };
-            text = &text[run + end + run..];
+            text = tail;
         } else if text.starts_with('[') {
             let Some(label_end) = text.find("](") else {
                 return false;
@@ -762,9 +826,11 @@ fn wrap_prose(spans: &[Span], width: usize) -> Vec<Vec<Span>> {
                 text = "�";
                 cells = 1;
             }
-            if tail.is_some_and(|(start, size)| {
-                index == start && size <= width && used > 0 && used + size > width
-            }) {
+            if !whitespace
+                && tail.is_some_and(|(start, size)| {
+                    index == start && size <= width && used > 0 && used + size > width
+                })
+            {
                 rows.push(Vec::new());
                 used = 0;
             }
@@ -788,28 +854,68 @@ fn wrap_prose(spans: &[Span], width: usize) -> Vec<Vec<Span>> {
     rows
 }
 
+// Only very wide windows need a reading measure. Still use more than 100
+// columns when there is room, without forcing a fixed column on split panes.
+fn prose_measure(width: usize) -> usize {
+    const START: usize = 96;
+    const MAX: usize = 124;
+    width.min((START + width.saturating_sub(START) / 2).min(MAX))
+}
+
+fn block_prefix(line: &Line, width: usize) -> String {
+    if matches!(line.kind, Kind::Fence | Kind::Code) {
+        return if width >= 8
+            && (line.kind == Kind::Code || line.spans.iter().any(|s| !s.text.is_empty()))
+        {
+            "│ ".to_owned()
+        } else {
+            String::new()
+        };
+    }
+    if line.kind == Kind::List {
+        let marker = line.prefix.trim_start_matches(' ');
+        let indent = line.prefix.len() - marker.len();
+        let marker_width = UnicodeWidthStr::width(marker);
+        if marker_width >= width {
+            return if width > 2 {
+                "• ".into()
+            } else {
+                String::new()
+            };
+        }
+        let indent = indent.min(width / 4).min(width - marker_width - 1);
+        return format!("{}{marker}", " ".repeat(indent));
+    }
+    if UnicodeWidthStr::width(line.prefix.as_str()) < width {
+        line.prefix.clone()
+    } else {
+        String::new()
+    }
+}
+
 fn paint(spans: &[Span], theme: &Theme, mode: ColorMode) -> String {
     let mut out = String::new();
+    let chrome = theme.transcript_chrome();
     for s in spans {
         if mode == ColorMode::None {
             out.push_str(&s.text);
             continue;
         }
-        match s.role {
-            Role::Text => out.push_str(default_foreground(mode)),
-            Role::Bold => out.push_str(&foreground(theme.rose, mode)),
-            Role::Italic => out.push_str(&foreground(theme.rose_soft, mode)),
-            Role::Heading | Role::Marker | Role::Link => {
-                out.push_str(&foreground(theme.rose, mode))
-            }
-            Role::Code => out.push_str(&foreground(theme.ok, mode)),
-            Role::Muted => out.push_str(&foreground(theme.placeholder, mode)),
-        }
-        if matches!(s.role, Role::Bold | Role::Heading) {
+        let tint = match s.role {
+            Role::Text | Role::Subheading | Role::Bold | Role::BlockCode => chrome.text,
+            Role::Heading | Role::Link => chrome.accent,
+            Role::Marker => chrome.structure,
+            Role::Italic | Role::Code | Role::CodeLabel | Role::Muted => chrome.muted,
+        };
+        out.push_str(&foreground(tint, mode));
+        if matches!(
+            s.role,
+            Role::Bold | Role::Heading | Role::Subheading | Role::Code
+        ) {
             out.push_str("\x1b[1m");
         }
         // SGR 3 is standout (often reverse video) in terminals advertising
-        // TERM=screen. The soft accent conveys emphasis without that ambiguity.
+        // TERM=screen. A second neutral tone conveys emphasis without that ambiguity.
         if s.role == Role::Link {
             out.push_str("\x1b[4m");
         }
@@ -835,17 +941,20 @@ fn render_lines(lines: &[Line], width: usize, theme: &Theme, mode: ColorMode) ->
             continue;
         }
         index += 1;
-        let prefix = wrap(&line.prefix, width)
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        let prefix_width = UnicodeWidthStr::width(prefix.as_str());
-        // At tiny widths prefer content over a marker consuming the entire row.
-        let (prefix, prefix_width) = if prefix_width >= width {
-            (String::new(), 0)
+        if line.gap_before {
+            out.push(String::new());
+        }
+        let is_prose = matches!(
+            line.kind,
+            Kind::Paragraph | Kind::Heading(_) | Kind::List | Kind::Quote
+        );
+        let measure = if is_prose {
+            prose_measure(width)
         } else {
-            (prefix, prefix_width)
+            width
         };
+        let prefix = block_prefix(line, measure);
+        let prefix_width = UnicodeWidthStr::width(prefix.as_str());
         let spans = if line.kind == Kind::Paragraph {
             inline(
                 &line
@@ -857,16 +966,13 @@ fn render_lines(lines: &[Line], width: usize, theme: &Theme, mode: ColorMode) ->
         } else {
             line.spans.clone()
         };
-        let wrapped = if matches!(
-            line.kind,
-            Kind::Paragraph | Kind::Heading(_) | Kind::List | Kind::Quote
-        ) {
-            wrap_prose(&spans, width - prefix_width)
+        let wrapped = if is_prose {
+            wrap_prose(&spans, measure - prefix_width)
         } else {
-            wrap_spans(&spans, width - prefix_width)
+            wrap_spans(&spans, measure - prefix_width)
         };
         for (index, row) in wrapped.iter().enumerate() {
-            let marker = if index == 0 {
+            let marker = if index == 0 || matches!(line.kind, Kind::Code | Kind::Fence) {
                 prefix.clone()
             } else {
                 " ".repeat(prefix_width)
@@ -874,7 +980,12 @@ fn render_lines(lines: &[Line], width: usize, theme: &Theme, mode: ColorMode) ->
             let mut rendered = if marker.is_empty() {
                 String::new()
             } else {
-                paint(&[span(&marker, Role::Marker)], theme, mode)
+                let role = if matches!(line.kind, Kind::Code | Kind::Fence) {
+                    Role::Muted
+                } else {
+                    Role::Marker
+                };
+                paint(&[span(&marker, role)], theme, mode)
             };
             rendered.push_str(&paint(row, theme, mode));
             out.push(rendered);
@@ -950,6 +1061,7 @@ fn render_table_group(
                 row.cells.into_iter().map(move |cell| Line {
                     kind: row.kind.clone(),
                     prefix: String::new(),
+                    gap_before: false,
                     spans: Vec::new(),
                     cells: vec![cell],
                 })

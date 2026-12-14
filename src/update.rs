@@ -58,7 +58,7 @@ fn version(value: &str) -> Result<&str, String> {
             .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
         || value.contains("..")
     {
-        return Err("Некорректная версия релиза".into());
+        return Err("Invalid release version".into());
     }
     Ok(value)
 }
@@ -68,15 +68,13 @@ pub(crate) fn should_update(
     available: &str,
     pinned: bool,
 ) -> Result<bool, String> {
-    let installed =
-        semver::Version::parse(installed).map_err(|_| "Некорректная установленная версия")?;
-    let available =
-        semver::Version::parse(available).map_err(|_| "Некорректная версия обновления")?;
+    let installed = semver::Version::parse(installed).map_err(|_| "Invalid installed version")?;
+    let available = semver::Version::parse(available).map_err(|_| "Invalid update version")?;
     Ok(available > installed || pinned && available != installed)
 }
 
 fn checked_url(value: &str) -> Result<reqwest::Url, String> {
-    let url = reqwest::Url::parse(value).map_err(|_| "Некорректный URL обновления")?;
+    let url = reqwest::Url::parse(value).map_err(|_| "Invalid update URL")?;
     let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     if (url.scheme() != "https" && !(url.scheme() == "http" && loopback))
         || !url.username().is_empty()
@@ -84,7 +82,7 @@ fn checked_url(value: &str) -> Result<reqwest::Url, String> {
         || url.fragment().is_some()
     {
         return Err(
-            "Обновление допускает только HTTPS (HTTP — только loopback) без credentials/fragment"
+            "Updates require HTTPS (HTTP is allowed only on loopback), without credentials or a fragment"
                 .into(),
         );
     }
@@ -120,12 +118,12 @@ async fn fetch(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<
         .error_for_status()
         .map_err(|e| e.to_string())?;
     if response.content_length().is_some_and(|n| n > limit as u64) {
-        return Err("Файл обновления превышает допустимый размер".into());
+        return Err("The update file exceeds the size limit".into());
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
         if chunk.len() > limit.saturating_sub(bytes.len()) {
-            return Err("Файл обновления превышает допустимый размер".into());
+            return Err("The update file exceeds the size limit".into());
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -139,7 +137,7 @@ fn target() -> Result<&'static str, String> {
         ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
         ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
-        _ => Err("Для этой платформы нет готового обновления".into()),
+        _ => Err("No update is available for this platform".into()),
     }
 }
 
@@ -156,39 +154,39 @@ fn archive_name(target: &str) -> String {
 
 fn checksum(bytes: &[u8], expected: &str) -> Result<(), String> {
     if expected.len() != 64 || !expected.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err("Некорректная SHA256".into());
+        return Err("Invalid SHA256 digest".into());
     }
     if !format!("{:x}", Sha256::digest(bytes)).eq_ignore_ascii_case(expected) {
-        return Err("SHA256 не совпадает; установленный файл не изменён".into());
+        return Err("SHA256 mismatch; the installed file was not changed".into());
     }
     Ok(())
 }
 
 fn checksum_entry(text: &[u8], name: &str) -> Result<String, String> {
-    let text = std::str::from_utf8(text).map_err(|_| "Некорректный SHA256SUMS")?;
+    let text = std::str::from_utf8(text).map_err(|_| "Invalid SHA256SUMS file")?;
     let mut found = None;
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         let (Some(hash), Some(file), None) = (parts.next(), parts.next(), parts.next()) else {
-            return Err("Некорректная строка SHA256SUMS".into());
+            return Err("Invalid SHA256SUMS entry".into());
         };
         if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err("Некорректная SHA256".into());
+            return Err("Invalid SHA256 digest".into());
         }
         if file.trim_start_matches('*') == name && found.replace(hash.to_owned()).is_some() {
-            return Err("Дублирующая SHA256".into());
+            return Err("Duplicate SHA256 entry".into());
         }
     }
-    found.ok_or_else(|| "В SHA256SUMS нет архива платформы".into())
+    found.ok_or_else(|| "SHA256SUMS has no entry for the platform archive".into())
 }
 
 fn asset<'a>(release: &'a Release, name: &str) -> Result<&'a str, String> {
     let mut matches = release.assets.iter().filter(|a| a.name == name);
     let found = matches
         .next()
-        .ok_or_else(|| format!("В релизе нет {name}"))?;
+        .ok_or_else(|| format!("The release does not contain {name}"))?;
     if matches.next().is_some() {
-        return Err(format!("Дублирующий asset: {name}"));
+        return Err(format!("Duplicate release asset: {name}"));
     }
     Ok(&found.browser_download_url)
 }
@@ -203,10 +201,10 @@ async fn github(
     let api = api.trim_end_matches('/');
     let endpoint = pin.map_or_else(|| format!("{api}/latest"), |v| format!("{api}/tags/v{v}"));
     let release: Release = serde_json::from_slice(&fetch(client, &endpoint, METADATA_LIMIT).await?)
-        .map_err(|e| format!("Некорректный ответ GitHub: {e}"))?;
+        .map_err(|e| format!("Invalid GitHub response: {e}"))?;
     let released = version(&release.tag_name)?.to_owned();
     if pin.is_some_and(|pin| pin != released) {
-        return Err("GitHub вернул другую версию".into());
+        return Err("GitHub returned a different version".into());
     }
     let normal = archive_name(target);
     let legacy = format!(
@@ -222,7 +220,7 @@ async fn github(
         .filter(|name| release.assets.iter().any(|a| a.name == *name))
         .collect();
     if names.len() != 1 {
-        return Err("Релиз должен содержать ровно один архив платформы".into());
+        return Err("The release must contain exactly one archive for this platform".into());
     }
     let url = asset(&release, names[0])?.to_owned();
     let sums = fetch(client, asset(&release, "SHA256SUMS")?, METADATA_LIMIT).await?;
@@ -243,7 +241,7 @@ async fn resolve(
     let base = base.trim_end_matches('/');
     let base_url = checked_url(base)?;
     if base_url.query().is_some() {
-        return Err("Base URL не должен содержать query".into());
+        return Err("The base URL must not contain a query".into());
     }
     if let Some(pin) = pin {
         let name = archive_name(target);
@@ -262,12 +260,12 @@ async fn resolve(
         Err(_) => return github(client, None, target).await,
     };
     let manifest: Manifest =
-        serde_json::from_slice(&bytes).map_err(|e| format!("Некорректный latest.json: {e}"))?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid latest.json: {e}"))?;
     let released = version(&manifest.version)?.to_owned();
     let platform = manifest
         .platforms
         .get(target)
-        .ok_or("В latest.json нет текущей платформы")?;
+        .ok_or("latest.json has no entry for this platform")?;
     checked_url(&platform.url)?;
     Ok(Candidate {
         version: released,
@@ -292,7 +290,7 @@ fn read_binary(reader: impl Read) -> Result<Vec<u8>, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.is_empty() || bytes.len() > BINARY_LIMIT {
-        return Err("Пустой или слишком большой исполняемый файл".into());
+        return Err("The executable is empty or exceeds the size limit".into());
     }
     Ok(bytes)
 }
@@ -303,7 +301,7 @@ fn extract(bytes: &[u8], windows: bool) -> Result<Vec<u8>, String> {
     if windows {
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
         if archive.len() > 128 {
-            return Err("Слишком много файлов в архиве".into());
+            return Err("The archive contains too many files".into());
         }
         for i in 0..archive.len() {
             let file = archive.by_index(i).map_err(|e| e.to_string())?;
@@ -316,7 +314,7 @@ fn extract(bytes: &[u8], windows: bool) -> Result<Vec<u8>, String> {
                         .is_some_and(|mode| mode & 0o170000 != 0 && mode & 0o170000 != 0o100000)
                     || binary.is_some()
                 {
-                    return Err("Неоднозначный или не обычный исполняемый файл в ZIP".into());
+                    return Err("The ZIP must contain exactly one regular executable file".into());
                 }
                 binary = Some(read_binary(file)?);
             }
@@ -326,40 +324,44 @@ fn extract(bytes: &[u8], windows: bool) -> Result<Vec<u8>, String> {
         let mut archive = tar::Archive::new(decoder.take(BINARY_LIMIT as u64 + 1024 * 1024));
         for (count, file) in archive.entries().map_err(|e| e.to_string())?.enumerate() {
             if count >= 128 {
-                return Err("Слишком много файлов в архиве".into());
+                return Err("The archive contains too many files".into());
             }
             let file = file.map_err(|e| e.to_string())?;
             let path = file.path_bytes();
             safe_member(&path)?;
             if path.as_ref() == name.as_bytes() || path.as_ref() == format!("./{name}").as_bytes() {
                 if !file.header().entry_type().is_file() || binary.is_some() {
-                    return Err("Неоднозначный или не обычный исполняемый файл в tar".into());
+                    return Err(
+                        "The tar archive must contain exactly one regular executable file".into(),
+                    );
                 }
                 binary = Some(read_binary(file)?);
             }
         }
     }
-    binary.ok_or_else(|| format!("В корне архива нет {name}"))
+    binary.ok_or_else(|| format!("The archive root does not contain {name}"))
 }
 
 fn safe_member(path: &[u8]) -> Result<(), String> {
-    let path = std::str::from_utf8(path).map_err(|_| "Некорректный путь в архиве")?;
+    let path = std::str::from_utf8(path).map_err(|_| "Invalid path in the archive")?;
     if path.starts_with('/')
         || path.contains('\\')
         || path.contains(':')
         || path.chars().any(char::is_control)
         || path.split('/').any(|part| part == "..")
     {
-        return Err("Небезопасный путь в архиве".into());
+        return Err("Unsafe path in the archive".into());
     }
     Ok(())
 }
 
 fn replace(executable: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = executable.parent().ok_or("Не найден каталог программы")?;
+    let parent = executable
+        .parent()
+        .ok_or("Could not locate the program directory")?;
     let metadata = std::fs::symlink_metadata(executable).map_err(|e| e.to_string())?;
     if !metadata.is_file() {
-        return Err("Программа не является обычным файлом".into());
+        return Err("The program is not a regular file".into());
     }
     let mut staged = tempfile::Builder::new()
         .prefix(".gitcode-update-")
@@ -381,17 +383,17 @@ fn replace(executable: &Path, bytes: &[u8]) -> Result<(), String> {
     {
         let old = executable.with_extension("exe.old");
         if old.try_exists().map_err(|e| e.to_string())? {
-            return Err("Остался предыдущий .old; перезапустите gitcode перед обновлением".into());
+            return Err("A previous .old file remains. Restart gitcode before updating".into());
         }
         std::fs::rename(executable, &old).map_err(|e| e.to_string())?;
         if let Err(error) = staged.persist(executable) {
             return match std::fs::rename(&old, executable) {
                 Ok(()) => Err(format!(
-                    "Замена не удалась, предыдущая версия восстановлена: {}",
+                    "Replacement failed; the previous version was restored: {}",
                     error.error
                 )),
                 Err(rollback) => Err(format!(
-                    "Замена не удалась: {}; восстановите {} вручную: {rollback}",
+                    "Replacement failed: {}. Restore {} manually: {rollback}",
                     error.error,
                     old.display()
                 )),
@@ -434,12 +436,12 @@ pub async fn run() -> Result<(), String> {
     let target = target()?;
     let mut candidate = resolve(&client, &base, pin, target).await?;
     if candidate.version == env!("CARGO_PKG_VERSION") {
-        println!("gitcode {} уже установлен.", candidate.version);
+        println!("gitcode {} is already installed.", candidate.version);
         return Ok(());
     }
     if !should_update(env!("CARGO_PKG_VERSION"), &candidate.version, pin.is_some())? {
         println!(
-            "Установленная версия {} новее опубликованной {}.",
+            "The installed version {} is newer than the published version {}.",
             env!("CARGO_PKG_VERSION"),
             candidate.version
         );
@@ -451,7 +453,7 @@ pub async fn run() -> Result<(), String> {
             candidate = github(&client, Some(&candidate.version), target)
                 .await
                 .map_err(|fallback| {
-                    format!("Основной сервер: {primary_error}; GitHub: {fallback}")
+                    format!("Primary update server: {primary_error}; GitHub: {fallback}")
                 })?;
             fetch(&client, &candidate.url, ARCHIVE_LIMIT).await?
         }
@@ -472,18 +474,18 @@ pub async fn run() -> Result<(), String> {
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     replace(&executable, &binary)?;
     println!(
-        "gitcode обновлён до {}. Перезапустите программу.",
+        "gitcode updated to {}. Restart the program.",
         candidate.version
     );
     if !candidate.changelog.is_empty() {
-        println!("Изменения:");
+        println!("Changes:");
         for line in candidate.changelog.lines().take(12) {
             let safe: String = line.chars().filter(|c| !c.is_control()).take(240).collect();
             println!("{safe}");
         }
     } else {
         println!(
-            "Описание релиза: https://github.com/jaddd14/gitcode-agent/releases/tag/v{}",
+            "Release notes: https://github.com/jaddd14/gitcode-agent/releases/tag/v{}",
             candidate.version
         );
     }

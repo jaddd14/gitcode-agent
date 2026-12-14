@@ -7,9 +7,9 @@ pub(super) fn frame(confirmed: bool, width: usize, height: usize, mode: ColorMod
     let theme = Theme::default();
     let width = width.max(1);
     let lines = vec![
-        picker::heading("  Включить BYPASS?", width, &theme, mode),
+        picker::heading("  Enable BYPASS?", width, &theme, mode),
         picker::text(
-            "  Режим даёт полный доступ без запросов",
+            "  Full access without approval prompts",
             width,
             theme.placeholder,
             mode,
@@ -17,16 +17,16 @@ pub(super) fn frame(confirmed: bool, width: usize, height: usize, mode: ColorMod
         String::new(),
         picker::choice(
             !confirmed,
-            "1. Нет, оставить текущий режим",
+            "1. No, keep current mode",
             "",
             width,
             &theme,
             mode,
         ),
-        picker::choice(confirmed, "2. Да, включить BYPASS", "", width, &theme, mode),
+        picker::choice(confirmed, "2. Yes, enable BYPASS", "", width, &theme, mode),
         String::new(),
         picker::text(
-            "  ↑↓ выбрать   enter подтвердить   esc назад",
+            "  ↑↓ Choose   Enter Confirm   Esc Back",
             width,
             theme.placeholder,
             mode,
@@ -108,8 +108,8 @@ mod tests {
                 let frame = frame(yes, width, 10, ColorMode::None);
                 let content = frame.lines.join("\n");
                 assert!(content.contains("BYPASS"));
-                assert!(content.contains(if yes { "› 2. Да" } else { "› 1. Нет" }));
-                assert!(content.contains("enter подтвердить"));
+                assert!(content.contains(if yes { "› 2. Yes" } else { "› 1. No" }));
+                assert!(content.contains("Enter Confirm"));
                 assert!(!content.contains('╭'));
                 assert!(frame.lines.iter().all(|line| line.width() <= width));
             }
@@ -122,9 +122,9 @@ mod tests {
                 let frame = frame(yes, 60, height, ColorMode::None);
                 assert!(frame.lines.len() <= height);
                 assert!(frame.lines.join("\n").contains(if yes {
-                    "› 2. Да"
+                    "› 2. Yes"
                 } else {
-                    "› 1. Нет"
+                    "› 1. No"
                 }));
             }
         }

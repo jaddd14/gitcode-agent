@@ -25,15 +25,15 @@ mod unix {
         match dir.create(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => return Err("не удалось создать каталог GitCode".into()),
+            Err(_) => return Err("Could not create the GitCode directory".into()),
         }
         let metadata =
-            fs::symlink_metadata(&path).map_err(|_| "не удалось проверить каталог GitCode")?;
+            fs::symlink_metadata(&path).map_err(|_| "Could not inspect the GitCode directory")?;
         if !metadata.is_dir()
             || metadata.file_type().is_symlink()
             || metadata.permissions().mode() & 0o077 != 0
         {
-            return Err("каталог GitCode должен быть приватным".into());
+            return Err("The GitCode directory must be private".into());
         }
         Ok(path)
     }
@@ -50,7 +50,7 @@ mod unix {
         let path = PathBuf::from(file);
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
-            .ok_or("не задан HOME")?;
+            .ok_or("HOME is not set")?;
         let dir = directory(&home)?;
         if path.parent() != Some(dir.as_path())
             || !path
@@ -58,7 +58,7 @@ mod unix {
                 .and_then(|s| s.to_str())
                 .is_some_and(|s| s.starts_with("launch-env-") && s.ends_with(".json"))
         {
-            return Err("неверный путь окружения GitCode".into());
+            return Err("Invalid path to the GitCode environment file".into());
         }
         let mut options = OpenOptions::new();
         options
@@ -66,24 +66,25 @@ mod unix {
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let file = options
             .open(&path)
-            .map_err(|_| "не удалось открыть окружение GitCode")?;
+            .map_err(|_| "Could not open the GitCode environment file")?;
         let meta = file
             .metadata()
-            .map_err(|_| "не удалось проверить окружение GitCode")?;
+            .map_err(|_| "Could not inspect the GitCode environment file")?;
         if !meta.is_file()
             || meta.permissions().mode() & 0o077 != 0
             || meta.nlink() != 1
             || meta.len() > 4 * 1024 * 1024
         {
-            return Err("небезопасный файл окружения GitCode".into());
+            return Err("Unsafe GitCode environment file".into());
         }
         let mut bytes = Vec::new();
         file.take(4 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| "не удалось прочитать окружение GitCode")?;
-        fs::remove_file(&path).map_err(|_| "не удалось удалить временное окружение GitCode")?;
+            .map_err(|_| "Could not read the GitCode environment file")?;
+        fs::remove_file(&path)
+            .map_err(|_| "Could not remove the temporary GitCode environment file")?;
         let vars: Vec<(Vec<u8>, Vec<u8>)> =
-            serde_json::from_slice(&bytes).map_err(|_| "неверное окружение GitCode")?;
+            serde_json::from_slice(&bytes).map_err(|_| "Invalid GitCode environment data")?;
         let original_term = vars
             .iter()
             .find(|(key, value)| key == b"TERM" && !value.contains(&0))
@@ -134,9 +135,9 @@ mod unix {
             })
             .collect();
         let data =
-            serde_json::to_vec(&vars).map_err(|_| "не удалось сохранить окружение GitCode")?;
+            serde_json::to_vec(&vars).map_err(|_| "Could not save the GitCode environment")?;
         if data.len() > 4 * 1024 * 1024 {
-            return Err("слишком большое окружение GitCode".into());
+            return Err("The GitCode environment is too large".into());
         }
         for attempt in 0..100 {
             let path = dir.join(format!("launch-env-{}-{attempt}.json", std::process::id()));
@@ -146,15 +147,15 @@ mod unix {
                 Ok(mut file) => {
                     if file.write_all(&data).is_err() {
                         let _ = fs::remove_file(&path);
-                        return Err("не удалось сохранить окружение GitCode".into());
+                        return Err("Could not save the GitCode environment".into());
                     }
                     return Ok(path);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return Err("не удалось сохранить окружение GitCode".into()),
+                Err(_) => return Err("Could not save the GitCode environment".into()),
             }
         }
-        Err("не удалось создать файл окружения GitCode".into())
+        Err("Could not create the GitCode environment file".into())
     }
 
     fn attach(target: &str, pane: Option<&str>, inside_tmux: bool) -> Result<bool, String> {
@@ -162,9 +163,9 @@ mod unix {
             let status = Command::new("tmux")
                 .args(["select-window", "-t", pane])
                 .status()
-                .map_err(|_| "не удалось выбрать окно GitCode")?;
+                .map_err(|_| "Could not select the GitCode window")?;
             if !status.success() {
-                return Err("не удалось выбрать окно GitCode".into());
+                return Err("Could not select the GitCode window".into());
             }
             let _ = Command::new("tmux")
                 .args(["select-pane", "-t", pane])
@@ -195,11 +196,11 @@ mod unix {
                 target,
             ])
             .status()
-            .map_err(|_| "не удалось подключиться к сессии GitCode")?;
+            .map_err(|_| "Could not attach to the GitCode session")?;
         if status.success() {
             Ok(true)
         } else {
-            Err("не удалось подключиться к сессии GitCode".into())
+            Err("Could not attach to the GitCode session".into())
         }
     }
 
@@ -209,7 +210,7 @@ mod unix {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map_err(|_| "не удалось настроить сессию GitCode")?;
+            .map_err(|_| "Could not configure the GitCode session")?;
         if status.success() {
             // tmux < 3.3 permits DCS passthrough unconditionally; newer versions
             // gate it per window. Never enable application clipboard access globally.
@@ -220,7 +221,7 @@ mod unix {
                 .status();
             Ok(())
         } else {
-            Err("не удалось скрыть строку tmux в сессии GitCode".into())
+            Err("Could not hide the tmux status bar in the GitCode session".into())
         }
     }
 
@@ -235,7 +236,7 @@ mod unix {
         }
         let root = std::env::current_dir()
             .and_then(fs::canonicalize)
-            .map_err(|_| "не удалось определить рабочий каталог")?;
+            .map_err(|_| "Could not determine the working directory")?;
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         root.hash(&mut hash);
         let prefix = format!("gitcode-{:016x}-", hash.finish());
@@ -249,10 +250,10 @@ mod unix {
         let list = match list {
             Ok(output) => output,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("Для продолжения после обрыва соединения установи tmux.");
+                eprintln!("Install tmux to resume a session after disconnecting.");
                 return Ok(false);
             }
-            Err(_) => return Err("не удалось запустить tmux".into()),
+            Err(_) => return Err("Could not start tmux".into()),
         };
         if continue_session && list.status.success() {
             let sessions = String::from_utf8_lossy(&list.stdout);
@@ -276,7 +277,7 @@ mod unix {
                     "#{pane_id}\t#{pane_current_path}\t#{pane_current_command}\t#{session_name}",
                 ])
                 .output()
-                .map_err(|_| "не удалось найти сессию GitCode")?;
+                .map_err(|_| "Could not find the GitCode session")?;
             let executable = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.file_name().map(|s| s.to_os_string()));
@@ -305,11 +306,11 @@ mod unix {
         }
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
-            .ok_or("не задан HOME")?;
+            .ok_or("HOME is not set")?;
         let path = env_file(&home)?;
         let name = format!("{prefix}{}", std::process::id());
         let executable =
-            std::env::current_exe().map_err(|_| "не удалось определить путь к GitCode")?;
+            std::env::current_exe().map_err(|_| "Could not find the GitCode executable")?;
         let mut home_var = OsString::from("HOME=");
         home_var.push(&home);
         let mut launch_var = OsString::from(format!("{ENV_FILE}="));
@@ -343,7 +344,7 @@ mod unix {
             .status();
         if !result.is_ok_and(|status| status.success()) {
             let _ = fs::remove_file(path);
-            return Err("не удалось создать фоновую сессию GitCode в tmux".into());
+            return Err("Could not start a background GitCode session in tmux".into());
         }
         if let Err(error) = hide_managed_status(&name) {
             let _ = fs::remove_file(&path);
@@ -365,7 +366,7 @@ mod unix {
             let _ = Command::new("tmux")
                 .args(["kill-session", "-t", &name])
                 .status();
-            return Err("не удалось передать окружение фоновой сессии GitCode".into());
+            return Err("Could not pass the environment to the background GitCode session".into());
         }
         attach(&name, None, false)
     }

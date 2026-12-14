@@ -17,7 +17,7 @@ fn slash_opens_without_completion_action_and_escape_preserves_text() {
     assert_eq!(key(&mut editor, KeyCode::Char('/')), Action::Redraw);
     assert!(editor.completion_open());
     let frame = Frame::input(&editor, &Status::default(), 80, 36);
-    assert!(frame.lines.iter().any(|line| line.contains("Команды")));
+    assert!(frame.lines.iter().any(|line| line.contains("Commands")));
     assert!(frame.lines.iter().all(|line| line.width() <= 80));
     key(&mut editor, KeyCode::Down);
     assert_eq!(editor.completion_selected(), 1);
@@ -72,7 +72,7 @@ fn ordinary_paste_and_arguments_do_not_open_the_command_menu() {
     editor.set_text(" new (вот тут был слеш new но пришлось убрать) · новый диалог\n│  /clear · очистить диалог");
     assert!(!editor.completion_open());
     let frame = Frame::input(&editor, &Status::default(), 80, 36);
-    assert!(!frame.lines.iter().any(|line| line.contains("Команды")));
+    assert!(!frame.lines.iter().any(|line| line.contains("Commands")));
 
     editor.set_text("/usage extra");
     assert!(!editor.completion_open());

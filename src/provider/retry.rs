@@ -3,7 +3,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Parse delay seconds or an IMF-fixdate without accepting unbounded sleeps.
-/// The transport's overall deadline remains authoritative for server delays.
+/// Each transport attempt has its own deadline; server-directed waits are capped.
 pub fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
     let value = value.trim();
     if let Ok(seconds) = value.parse::<u64>() {
@@ -90,7 +90,7 @@ impl Policy {
         }
         if let Some(delay) = retry_after {
             // A server-blessed immediate retry still needs a beat: retrying in the
-            // same millisecond looked like "0с" in the UI and hammered the API.
+            // same millisecond looked like "0s" in the UI and hammered the API.
             return Some(delay.min(Duration::from_secs(300)).max(MIN_DELAY));
         }
         let factor = 1_u32.checked_shl(attempt.min(30)).unwrap_or(u32::MAX);

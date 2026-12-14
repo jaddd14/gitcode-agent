@@ -271,6 +271,25 @@ pub struct UsageSummary {
 impl UsageSummary {
     /// Summarize a slice of usage entries.
     pub fn from_entries(entries: &[UsageEntry]) -> Self {
+        Self::from_records(entries)
+    }
+
+    /// Summarize the given number of UTC calendar days, including the current day.
+    /// Future records are always excluded from these time windows.
+    pub fn for_utc_days(entries: &[UsageEntry], now_ms: u64, days: u64) -> Self {
+        const DAY_MS: u64 = 86_400_000;
+        if days == 0 {
+            return Self::default();
+        }
+        let start = (now_ms / DAY_MS).saturating_sub(days - 1) * DAY_MS;
+        Self::from_records(
+            entries
+                .iter()
+                .filter(|record| (start..=now_ms).contains(&record.timestamp_ms)),
+        )
+    }
+
+    fn from_records<'a>(entries: impl IntoIterator<Item = &'a UsageEntry>) -> Self {
         let mut s = Self::default();
         let mut tps_sum = 0.0;
         for e in entries {
@@ -303,22 +322,25 @@ impl UsageSummary {
 
 /// Render `/cost` compact one-line summary.
 pub fn render_cost_short(summary: &UsageSummary) -> String {
-    if summary.requests == 0 || (summary.known_cost_usd == 0.0 && summary.unpriced_requests > 0) {
+    let cost = if summary.requests == 0 || summary.unpriced_requests == summary.requests {
+        "no price data".to_owned()
+    } else if summary.unpriced_requests > 0 {
         format!(
-            "Tokens: {} in / {} out (cache read {}) · Cost: tokens-only (unpriced model)",
-            summary.input_tokens, summary.output_tokens, summary.cache_read_tokens
+            "${:.4} USD known ({} unpriced requests)",
+            summary.known_cost_usd, summary.unpriced_requests
         )
     } else {
-        format!(
-            "Session: ${:.4} USD · {} reqs · {} in / {} out · cache hit {:.1}% · {:.1} tok/s",
-            summary.known_cost_usd,
-            summary.requests,
-            summary.input_tokens,
-            summary.output_tokens,
-            summary.cache_hit_rate * 100.0,
-            summary.avg_tokens_per_sec
-        )
-    }
+        format!("${:.4} USD", summary.known_cost_usd)
+    };
+    format!(
+        "{} reqs · {} in / {} out (cache read {}) · Cost: {cost} · cache hit {:.1}% · {:.1} tok/s",
+        summary.requests,
+        summary.input_tokens,
+        summary.output_tokens,
+        summary.cache_read_tokens,
+        summary.cache_hit_rate * 100.0,
+        summary.avg_tokens_per_sec
+    )
 }
 
 /// Render `/usage` panel with session/window breakdowns and a flat-color daily bar chart.
@@ -329,36 +351,15 @@ pub fn render_usage_panel(
     mode: ColorMode,
 ) -> Vec<String> {
     let day_ms = 86_400_000u64;
-    let session_entries: Vec<_> = entries
-        .iter()
-        .filter(|e| e.session_id == session_id)
-        .cloned()
-        .collect();
-    let today_entries: Vec<_> = entries
-        .iter()
-        .filter(|e| e.timestamp_ms >= now_ms.saturating_sub(day_ms))
-        .cloned()
-        .collect();
-    let week_entries: Vec<_> = entries
-        .iter()
-        .filter(|e| e.timestamp_ms >= now_ms.saturating_sub(7 * day_ms))
-        .cloned()
-        .collect();
-    let month_entries: Vec<_> = entries
-        .iter()
-        .filter(|e| e.timestamp_ms >= now_ms.saturating_sub(30 * day_ms))
-        .cloned()
-        .collect();
-
-    let session = UsageSummary::from_entries(&session_entries);
-    let today = UsageSummary::from_entries(&today_entries);
-    let week = UsageSummary::from_entries(&week_entries);
-    let month = UsageSummary::from_entries(&month_entries);
+    let session = UsageSummary::from_records(entries.iter().filter(|e| e.session_id == session_id));
+    let today = UsageSummary::for_utc_days(entries, now_ms, 1);
+    let week = UsageSummary::for_utc_days(entries, now_ms, 7);
+    let month = UsageSummary::for_utc_days(entries, now_ms, 30);
     let all = UsageSummary::from_entries(entries);
 
     let mut lines = vec![
         format!("Current session: {}", render_cost_short(&session)),
-        format!("Today:           {}", render_cost_short(&today)),
+        format!("Today (UTC):     {}", render_cost_short(&today)),
         format!("Last 7 days:     {}", render_cost_short(&week)),
         format!("Last 30 days:    {}", render_cost_short(&month)),
         format!("All-time:        {}", render_cost_short(&all)),

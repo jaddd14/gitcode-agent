@@ -9,37 +9,157 @@ use std::{
     path::Path,
 };
 
-/// Resolve an environment credential first, then its private file under the user home.
-/// Missing files mean unauthenticated access; unsafe or unreadable files fail closed.
+/// Where the active credential came from (or why none is available).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Source {
+    /// This profile intentionally sends no credential.
+    Keyless,
+    /// The configured environment variable is set.
+    Environment,
+    /// The configured key was read from the private store.
+    Saved,
+    /// No environment or saved key was found.
+    Missing,
+    /// A configured key could not safely be read.
+    Unreadable,
+}
+
+impl Source {
+    /// The configuration locally has what it needs to authenticate.
+    pub fn ready(self) -> bool {
+        matches!(self, Self::Keyless | Self::Environment | Self::Saved)
+    }
+
+    /// Safe, value-free explanation for diagnostics.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Keyless => "provider is configured without authentication",
+            Self::Environment => "credential available from the configured environment variable",
+            Self::Saved => "credential available from the private store",
+            Self::Missing => {
+                "no credential in the configured environment variable or private store"
+            }
+            Self::Unreadable => "cannot safely read the configured credential",
+        }
+    }
+}
+
+fn valid_header(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value == value.trim()
+        && reqwest::header::HeaderValue::from_str(value).is_ok()
+}
+
+fn malformed_key(home: &Path) -> crate::error::Error {
+    io(
+        "validate credential",
+        home.join(".gitcode/credentials"),
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "credential is not a valid single header value",
+        ),
+    )
+}
+
+/// Resolve the configured environment credential first, then its private file.
+/// Missing files mean no credential; unsafe or unreadable files fail closed.
+pub fn resolve_with_source(
+    home: &Path,
+    key_env: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<(Option<Secret>, Source)> {
+    if key_env.is_empty() {
+        return Ok((None, Source::Keyless));
+    }
+    validate_identifier(home, key_env)?;
+    if let Some(value) = env.get(key_env).filter(|value| !value.is_empty()) {
+        if !valid_header(value) {
+            return Err(malformed_key(home));
+        }
+        return Ok((Some(Secret::new(value.clone())), Source::Environment));
+    }
+    match saved_path(home, key_env, false)? {
+        Some(path) => match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok((None, Source::Missing))
+            }
+            Err(error) => Err(io("inspect credential", path, error)),
+            Ok(_) => {
+                let secret = read(&path)?;
+                if secret.expose().is_empty() {
+                    Ok((None, Source::Missing))
+                } else if valid_header(secret.expose()) {
+                    Ok((Some(secret), Source::Saved))
+                } else {
+                    Err(malformed_key(home))
+                }
+            }
+        },
+        None => Ok((None, Source::Missing)),
+    }
+}
+
+/// Resolve just the secret, without its origin.
 pub fn resolve(
     home: &Path,
     key_env: &str,
     env: &BTreeMap<String, String>,
 ) -> Result<Option<Secret>> {
-    if let Some(value) = env.get(key_env).filter(|value| !value.is_empty()) {
-        return Ok(Some(Secret::new(value.clone())));
-    }
-    // Environment names are also filenames; never let configuration escape the store.
-    if key_env.is_empty()
-        || !key_env
+    resolve_with_source(home, key_env, env).map(|(secret, _)| secret)
+}
+
+fn validate_identifier(home: &Path, key_env: &str) -> Result<()> {
+    if !key_env.is_empty()
+        && key_env.len() <= 255
+        && key_env
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
     {
-        return Err(io(
+        Ok(())
+    } else {
+        Err(io(
             "resolve credential",
             home.join(".gitcode/credentials"),
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "invalid credential identifier",
             ),
-        ));
+        ))
     }
-    let directory = home.join(".gitcode/credentials");
-    match std::fs::symlink_metadata(&directory) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io("inspect credential store", directory, error)),
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-        Ok(_) => {
+}
+
+fn saved_path(
+    home: &Path,
+    key_env: &str,
+    create_directories: bool,
+) -> Result<Option<std::path::PathBuf>> {
+    validate_identifier(home, key_env)?;
+    let parent = home.join(".gitcode");
+    let store = parent.join("credentials");
+    for directory in [&parent, &store] {
+        let created = if create_directories {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(directory) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(error) => return Err(io("create credential store", directory, error)),
+            }
+        } else {
+            false
+        };
+        let metadata = match std::fs::symlink_metadata(directory) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create_directories => {
+                return Ok(None)
+            }
+            Err(error) => return Err(io("inspect credential store", directory, error)),
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
             return Err(io(
                 "inspect credential store",
                 directory,
@@ -49,12 +169,68 @@ pub fn resolve(
                 ),
             ));
         }
+        #[cfg(unix)]
+        if create_directories {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return Err(io(
+                    "inspect credential store",
+                    directory,
+                    std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "credential directory must be private",
+                    ),
+                ));
+            }
+        }
+        #[cfg(windows)]
+        if created && !crate::platform::restrict_credentials(directory) {
+            let _ = std::fs::remove_dir(directory);
+            return Err(io(
+                "restrict credential store ACL",
+                directory,
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "cannot restrict credential directory ACL",
+                ),
+            ));
+        }
+        #[cfg(not(windows))]
+        let _ = created;
     }
-    let path = directory.join(key_env);
+    Ok(Some(store.join(key_env)))
+}
+
+/// Store a new named credential, initializing private directories on first use.
+pub fn store(home: &Path, key_env: &str, secret: &Secret) -> Result<()> {
+    let path = saved_path(home, key_env, true)?.ok_or_else(|| {
+        io(
+            "create credential store",
+            home,
+            std::io::ErrorKind::NotFound.into(),
+        )
+    })?;
+    if !valid_header(secret.expose()) {
+        return Err(malformed_key(home));
+    }
+    create(&path, secret)
+}
+
+/// Delete only the named stored credential. Environment entries are untouched.
+pub fn remove_saved(home: &Path, key_env: &str) -> Result<bool> {
+    let Some(path) = saved_path(home, key_env, false)? else {
+        return Ok(false);
+    };
     match std::fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(io("inspect credential", path, error)),
-        Ok(_) => read(&path).map(|secret| (!secret.expose().is_empty()).then_some(secret)),
+        Ok(_) => {
+            // Validate that this is a regular private credential before removal.
+            read(&path)?;
+            std::fs::remove_file(&path)
+                .map_err(|error| io("remove stored credential", path, error))?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io("inspect stored credential", path, error)),
     }
 }
 
@@ -114,9 +290,15 @@ pub fn create(path: &Path, secret: &Secret) -> Result<()> {
             ));
         }
     }
-    file.write_all(secret.expose().as_bytes())
-        .map_err(|e| io("write credential", path, e))?;
-    file.sync_all().map_err(|e| io("sync credential", path, e))
+    let saved = file
+        .write_all(secret.expose().as_bytes())
+        .and_then(|()| file.sync_all());
+    if let Err(error) = saved {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(io("save credential", path, error));
+    }
+    Ok(())
 }
 
 /// Read a private, regular credential file, rejecting permissive Unix modes.
@@ -208,6 +390,60 @@ pub fn redact(text: &str, secrets: &[Secret]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn fresh_credential_store_creates_private_paths_and_removes_only_the_selected_key() {
+        let home = tempfile::tempdir().unwrap();
+        let other = "OTHER_PROVIDER_KEY";
+        let key = "FIXTURE_API_KEY";
+        let secret = Secret::new("not-a-real-credential".into());
+        store(home.path(), key, &secret).unwrap();
+        store(home.path(), other, &secret).unwrap();
+        assert!(store(home.path(), key, &secret).is_err());
+        let access = resolve_with_source(home.path(), key, &BTreeMap::new()).unwrap();
+        assert_eq!(access.1, Source::Saved);
+        assert_eq!(access.0.unwrap().expose(), secret.expose());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for dir in [".gitcode", ".gitcode/credentials"] {
+                let mode = std::fs::metadata(home.path().join(dir))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o700);
+            }
+            let mode = std::fs::metadata(home.path().join(".gitcode/credentials").join(key))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(remove_saved(home.path(), key).unwrap());
+        assert!(!remove_saved(home.path(), key).unwrap());
+        assert_eq!(
+            resolve_with_source(home.path(), key, &BTreeMap::new())
+                .unwrap()
+                .1,
+            Source::Missing
+        );
+        assert_eq!(
+            resolve_with_source(home.path(), other, &BTreeMap::new())
+                .unwrap()
+                .1,
+            Source::Saved
+        );
+        let env = BTreeMap::from([(key.to_owned(), "not-a-real-env-token".to_owned())]);
+        assert_eq!(
+            resolve_with_source(home.path(), key, &env).unwrap().1,
+            Source::Environment
+        );
+        assert_eq!(
+            resolve_with_source(home.path(), "", &env).unwrap().1,
+            Source::Keyless
+        );
+    }
+
     #[test]
     fn formatting_and_redaction() {
         let secret = Secret::new("example-sensitive-value".into());

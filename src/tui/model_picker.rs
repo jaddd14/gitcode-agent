@@ -20,6 +20,18 @@ fn filter(models: &[String], query: &str) -> Vec<usize> {
         .collect()
 }
 
+fn capacity(height: usize) -> usize {
+    height
+        .saturating_sub(
+            usize::from(height >= 3)
+                + usize::from(height >= 4)
+                + usize::from(height >= 2)
+                + usize::from(height >= 7)
+                + usize::from(height >= 9),
+        )
+        .max(1)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rows(
     models: &[String],
@@ -32,41 +44,42 @@ fn rows(
     mode: ColorMode,
 ) -> Vec<String> {
     let theme = Theme::default();
-    let capacity = height.saturating_sub(5).max(1);
-    let pages = results.len().max(1).div_ceil(capacity);
-    let page = (selected / capacity).min(pages - 1);
-    let mut out = vec![
-        picker::heading(
-            &format!(
-                "  Выбор модели · страница {} / {} · {} моделей",
-                page + 1,
-                pages,
-                results.len()
-            ),
+    let capacity = capacity(height);
+    let active = selected.min(results.len().saturating_sub(1));
+    let page = active / capacity;
+    let mut out = Vec::new();
+    if height >= 3 {
+        let detail = if results.is_empty() {
+            "No matches".to_owned()
+        } else {
+            format!("{} of {}", active + 1, results.len())
+        };
+        out.push(picker::sheet_title("Models", &detail, width, &theme, mode));
+    }
+    if height >= 9 {
+        out.push(String::new());
+    }
+    if height >= 4 {
+        let search = if query.is_empty() {
+            "   Search · start typing".to_owned()
+        } else {
+            format!(
+                "   Search · {}",
+                picker::middle_clip(&super::plain(query), width.saturating_sub(11))
+            )
+        };
+        out.push(picker::text(
+            &search,
             width,
-            &theme,
+            picker::note_color(&theme),
             mode,
-        ),
-        picker::text(
-            &format!(
-                "  Поиск: {}",
-                if query.is_empty() {
-                    "начните печатать название"
-                } else {
-                    query
-                }
-            ),
-            width,
-            theme.panel_text,
-            mode,
-        ),
-        String::new(),
-    ];
+        ));
+    }
     if results.is_empty() {
         out.push(picker::text(
-            "  Модели не найдены",
+            "   No models found",
             width,
-            theme.placeholder,
+            theme.panel_text,
             mode,
         ));
     } else {
@@ -77,34 +90,96 @@ fn rows(
             .take(capacity)
         {
             let model = &models[*index];
-            let label = format!(
-                "{}. {}{}",
-                position + 1,
-                super::plain(model),
-                if model == current {
-                    " (текущая)"
-                } else {
-                    ""
-                }
-            );
-            out.push(picker::choice(
-                position == selected,
-                &label,
-                "",
+            out.push(picker::entry(
+                position == active,
+                &super::plain(model),
+                if model == current { "active" } else { "" },
                 width,
                 &theme,
                 mode,
             ));
         }
     }
-    out.push(String::new());
-    out.push(picker::text(
-        "  ↑↓ выбор   PgUp/PgDn страницы   enter применить   esc назад",
+    if height >= 7 {
+        out.push(String::new());
+    }
+    if height >= 2 {
+        out.push(picker::keys(
+            "↑↓ Choose   PgUp/PgDn Page   Enter Apply   Esc Back",
+            "↑↓ · PgUp/Dn · Enter · Esc",
+            width,
+            &theme,
+            mode,
+        ));
+    }
+    out
+}
+
+fn catalog_status(
+    renderer: &mut Renderer<io::Stdout>,
+    message: &str,
+    failure: bool,
+) -> io::Result<()> {
+    let (width, height) = renderer.size();
+    let width = width.saturating_sub(1);
+    let theme = Theme::default();
+    let mode = renderer.color_mode();
+    let mut lines = vec![
+        picker::sheet_title(
+            "Models",
+            if failure {
+                "Catalog unavailable"
+            } else {
+                "Provider catalog"
+            },
+            width,
+            &theme,
+            mode,
+        ),
+        picker::text(
+            &format!("   {message}"),
+            width,
+            if failure {
+                theme.error
+            } else {
+                theme.panel_text
+            },
+            mode,
+        ),
+    ];
+    if failure && height >= 5 {
+        lines.push(picker::text(
+            "   Or enter /model <ID>",
+            width,
+            picker::note_color(&theme),
+            mode,
+        ));
+    }
+    lines.push(picker::keys(
+        if failure {
+            "R Retry   Esc Back"
+        } else {
+            "Esc Cancel"
+        },
+        if failure { "R · Esc" } else { "Esc" },
         width,
-        theme.placeholder,
+        &theme,
         mode,
     ));
-    picker::constrain(out, height)
+    renderer.paint_styled(&Frame {
+        lines: picker::constrain(lines, height),
+        cursor: None,
+    })
+}
+
+fn paste_query(query: &mut String, text: &str) {
+    let capacity = 128usize.saturating_sub(query.chars().count());
+    query.extend(
+        text.trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(capacity),
+    );
 }
 
 /// Fetch and select a model; cancellation preserves the current selection.
@@ -115,33 +190,7 @@ pub async fn select(
     client: &Client,
 ) -> io::Result<Option<String>> {
     let models = 'fetch: loop {
-        let (width, _) = renderer.size();
-        let theme = Theme::default();
-        renderer.paint_styled(&Frame {
-            lines: vec![
-                picker::heading(
-                    "  Выбор модели",
-                    width.saturating_sub(1),
-                    &theme,
-                    renderer.color_mode(),
-                ),
-                String::new(),
-                picker::text(
-                    "  Загружаем модели провайдера…",
-                    width.saturating_sub(1),
-                    theme.panel_text,
-                    renderer.color_mode(),
-                ),
-                String::new(),
-                picker::text(
-                    "  esc назад",
-                    width.saturating_sub(1),
-                    theme.placeholder,
-                    renderer.color_mode(),
-                ),
-            ],
-            cursor: None,
-        })?;
+        catalog_status(renderer, "Loading provider models…", false)?;
         let request = client.list_models();
         tokio::pin!(request);
         let result = loop {
@@ -149,7 +198,10 @@ pub async fn select(
                 result = &mut request => break result,
                 event = events.next() => match event {
                     Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release && (key.code == KeyCode::Esc || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))) => return Ok(None),
-                    Some(Ok(Event::Resize(w, h))) => renderer.resize(w.into(), h.into()),
+                    Some(Ok(Event::Resize(w, h))) => {
+                        renderer.resize(w.into(), h.into());
+                        catalog_status(renderer, "Loading provider models…", false)?;
+                    },
                     Some(Err(error)) => return Err(error),
                     None => return Ok(None),
                     _ => {}
@@ -159,33 +211,7 @@ pub async fn select(
         match result {
             Ok(models) => break 'fetch models,
             Err(message) => loop {
-                let (width, _) = renderer.size();
-                let theme = Theme::default();
-                renderer.paint_styled(&Frame {
-                    lines: vec![
-                        picker::heading(
-                            "  Выбор модели",
-                            width.saturating_sub(1),
-                            &theme,
-                            renderer.color_mode(),
-                        ),
-                        String::new(),
-                        picker::text(
-                            &format!("  Не удалось загрузить модели: {message}"),
-                            width.saturating_sub(1),
-                            theme.panel_text,
-                            renderer.color_mode(),
-                        ),
-                        String::new(),
-                        picker::text(
-                            "  r повторить   esc назад",
-                            width.saturating_sub(1),
-                            theme.placeholder,
-                            renderer.color_mode(),
-                        ),
-                    ],
-                    cursor: None,
-                })?;
+                catalog_status(renderer, &super::plain(&message), true)?;
                 match events.next().await {
                     Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
                         match key.code {
@@ -211,8 +237,8 @@ pub async fn select(
         let results = filter(&models, &query);
         selected = selected.min(results.len().saturating_sub(1));
         let (width, height) = renderer.size();
-        let menu_height = picker::height(height);
-        let capacity = menu_height.saturating_sub(5).max(1);
+        let menu_height = picker::settings_height(height);
+        let capacity = capacity(menu_height);
         renderer.paint_styled(&Frame {
             lines: rows(
                 &models,
@@ -257,6 +283,10 @@ pub async fn select(
                 }
                 _ => {}
             },
+            Some(Ok(Event::Paste(text))) => {
+                paste_query(&mut query, &text);
+                selected = 0;
+            }
             Some(Ok(Event::Resize(w, h))) => renderer.resize(w.into(), h.into()),
             Some(Err(error)) => return Err(error),
             None => return Ok(None),
@@ -268,6 +298,16 @@ pub async fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pasted_model_fragment_uses_the_same_bounded_search() {
+        let mut query = "provider/".to_owned();
+        paste_query(&mut query, "  example-model\t\n");
+        assert_eq!(query, "provider/example-model");
+        assert_eq!(filter(&["provider/EXAMPLE-MODEL".into()], &query), [0]);
+        paste_query(&mut query, &"界".repeat(200));
+        assert_eq!(query.chars().count(), 128);
+    }
+
     #[test]
     fn large_catalog_is_searchable_and_each_page_keeps_the_selection_visible() {
         let models: Vec<_> = (0..400).map(|i| format!("model-{i:03}")).collect();
@@ -284,14 +324,26 @@ mod tests {
                 ColorMode::None,
             );
             assert!(output.len() <= 10);
-            assert!(output.join("\n").contains(&format!(
-                "› {}. {}",
-                selected + 1,
-                models[selected]
-            )));
+            assert!(output
+                .join("\n")
+                .contains(&format!("› {}", models[selected])));
             assert!(!output.join("\n").contains('╭'));
         }
         assert_eq!(filter(&models, "MODEL-399"), vec![399]);
         assert!(filter(&models, "absent").is_empty());
+    }
+
+    #[test]
+    fn narrow_picker_keeps_model_variant_and_keyboard_hints() {
+        use unicode_width::UnicodeWidthStr;
+        let models = ["org/a-long-кириллическое-название-2026-v2".into()];
+        let body = rows(&models, &[0], &models[0], "", 0, 29, 5, ColorMode::None);
+        assert!(body
+            .iter()
+            .any(|line| line.contains("2026-v2") && line.contains("active")));
+        assert!(body
+            .iter()
+            .any(|line| line.contains("Enter") && line.contains("Esc")));
+        assert!(body.iter().all(|line| line.width() <= 29));
     }
 }

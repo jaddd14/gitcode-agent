@@ -31,7 +31,14 @@ fn apply_message_cache_breakpoints(messages: &mut [Value]) {
             if remaining == 0 {
                 break;
             }
-            if let Some(object) = block.as_object_mut() {
+            // Signed reasoning and unsupported block types must remain unmodified.
+            if matches!(
+                block["type"].as_str(),
+                Some("text" | "image" | "document" | "tool_use" | "tool_result")
+            ) {
+                let Some(object) = block.as_object_mut() else {
+                    continue;
+                };
                 object.insert("cache_control".into(), json!({"type":"ephemeral"}));
                 remaining -= 1;
             }
@@ -56,7 +63,15 @@ pub fn encode(request: &Request, cache: bool) -> Result<Value, String> {
         for block in &message.content {
             content.push(match block {
                 Content::Text {text} => json!({"type":"text","text":text}),
-                Content::Thinking {thinking,signature,..} => json!({"type":"thinking","thinking":thinking,"signature":signature}),
+                Content::Thinking {thinking,signature:Some(signature),..} => json!({"type":"thinking","thinking":thinking,"signature":signature}),
+                Content::Thinking {encrypted_content:Some(data),..} => {
+                    let Ok(item) = serde_json::from_str::<Value>(data) else { continue; };
+                    if item["type"] != "redacted_thinking" || item["data"].as_str().is_none() {
+                        continue;
+                    }
+                    item
+                },
+                Content::Thinking {..} => continue,
                 Content::ToolUse {id,name,input} => json!({"type":"tool_use","id":id,"name":name,"input":input}),
                 Content::ToolResult {tool_use_id,content,is_error} => json!({"type":"tool_result","tool_use_id":tool_use_id,"content":content,"is_error":is_error}),
                 Content::Image {media_type,data} => json!({"type":"image","source":{"type":"base64","media_type":media_type,"data":data}}),
@@ -126,6 +141,7 @@ pub struct Stream {
     blocks: BTreeMap<u64, Block>,
     open_blocks: BTreeMap<u64, String>,
     thinking_blocks: BTreeMap<u64, (String, String)>,
+    redacted_thinking: BTreeMap<u64, String>,
     seen_blocks: BTreeSet<u64>,
     started: bool,
     message_delta_seen: bool,
@@ -173,6 +189,15 @@ impl Stream {
                             block["thinking"].as_str().unwrap_or_default().to_owned(),
                             block["signature"].as_str().unwrap_or_default().to_owned(),
                         ),
+                    );
+                }
+                if block_type == "redacted_thinking" {
+                    let data = block["data"]
+                        .as_str()
+                        .ok_or("missing redacted thinking data")?;
+                    self.redacted_thinking.insert(
+                        index,
+                        json!({"type":"redacted_thinking","data":data}).to_string(),
                     );
                 }
                 if block["type"] == "tool_use" {
@@ -253,6 +278,14 @@ impl Stream {
                     output.push(Event::ThinkingComplete {
                         thinking,
                         signature: (!signature.is_empty()).then_some(signature),
+                        encrypted_content: None,
+                    });
+                }
+                if let Some(encrypted_content) = self.redacted_thinking.remove(&index) {
+                    output.push(Event::ThinkingComplete {
+                        thinking: String::new(),
+                        signature: None,
+                        encrypted_content: Some(encrypted_content),
                     });
                 }
                 if let Some(block) = self.blocks.remove(&index) {

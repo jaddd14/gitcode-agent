@@ -76,7 +76,7 @@ pub fn presets() -> Vec<Preset> {
 }
 
 /// Provider-specific request compatibility switches.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Quirks {
     /// Prefer max_completion_tokens over max_tokens in Chat requests.

@@ -437,3 +437,32 @@ fn binary_and_invalid_utf8_edits_fail_without_data_loss() {
         assert_eq!(w.read("a"), bytes);
     }
 }
+
+#[test]
+fn patch_pure_addition_obeys_an_explicit_anchor() {
+    let mut w = Workspace::new();
+    w.seed("a", b"first\nanchor\nlast\n");
+    w.patch(
+        "*** Begin Patch\n*** Update File: a\n@@ anchor\n+inserted\n@@ last\n+tail\n*** End Patch",
+    )
+    .unwrap();
+    assert_eq!(w.read("a"), b"first\nanchor\ninserted\nlast\ntail\n");
+}
+
+#[test]
+#[cfg(unix)]
+fn patch_move_preserves_executable_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = Workspace::new();
+    w.seed("script", b"#!/bin/sh\necho old\n");
+    fs::set_permissions(w.root.join("script"), fs::Permissions::from_mode(0o751)).unwrap();
+    w.patch("*** Begin Patch\n*** Update File: script\n*** Move to: bin/renamed\n@@\n-echo old\n+echo new\n*** End Patch")
+        .unwrap();
+    assert!(!w.root.join("script").exists());
+    assert_eq!(w.read("bin/renamed"), b"#!/bin/sh\necho new\n");
+    let mode = fs::metadata(w.root.join("bin/renamed"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o751);
+}

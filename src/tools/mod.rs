@@ -4,6 +4,9 @@
 pub mod editing;
 /// Persistent non-interactive Bash sessions and permission checks.
 pub mod shell;
+mod shell_jobs;
+
+pub use shell_jobs::{BackgroundCompletion, ForegroundShellControl};
 
 use crate::{
     perm::{Decision, Engine},
@@ -23,149 +26,19 @@ pub struct Tools {
     pub permissions: Engine,
     /// Last observed file bytes; mutations must compare before overwriting.
     pub read_state: BTreeMap<PathBuf, Vec<u8>>,
-    /// Active background shell jobs indexed by job identifier.
-    jobs: BTreeMap<String, shell::Job>,
-    /// Monotonic counter for background shell job identifiers.
-    next_job_id: u64,
-    job_handles: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
-    /// Results of background jobs that finished on their own, awaiting delivery to the model.
-    completed: Arc<Mutex<Vec<BackgroundCompletion>>>,
-    completion_notify: Arc<tokio::sync::Notify>,
-    /// Human-readable label and command for each live job.
-    job_labels: BTreeMap<String, (String, String)>,
+    jobs: shell_jobs::Jobs,
+    memory: Option<crate::memory::Memory>,
     todos: crate::agent::agency::TodoList,
     approved_shell_prefixes: Vec<String>,
     shell_selection: String,
+    wait_for_shell_completion: bool,
     hooks: Vec<crate::extensibility::HookRule>,
     mcp_stdio: BTreeMap<String, (crate::mcp::McpServerConfig, crate::mcp::StdioMcpSession)>,
 }
 
-/// A finished background job waiting to be delivered to the model.
-#[derive(Debug, Clone)]
-pub struct BackgroundCompletion {
-    /// Human-readable job label.
-    pub label: String,
-    /// Executed command.
-    pub command: String,
-    /// Captured output.
-    pub output: String,
-    /// Whether the job should be reported as a failure.
-    pub is_error: bool,
-    /// Exit code when the job exited normally.
-    pub exit_code: Option<i32>,
-    /// Whether the job hit its timeout.
-    pub timed_out: bool,
-    /// Wall-clock duration in milliseconds.
-    pub duration_ms: u64,
-}
-
-/// Short, readable label such as `cargo-build` taken from the command line.
-fn job_label(command: &str) -> String {
-    let lowered = command.trim().to_ascii_lowercase();
-    let mut words: Vec<&str> = lowered
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '>'))
-        .filter(|word| {
-            !word.is_empty()
-                && !matches!(
-                    *word,
-                    "sudo" | "env" | "nohup" | "time" | "then" | "do" | "cd" | "&&" | "||" | "exec"
-                )
-                && !word.starts_with('#')
-        })
-        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_'))
-        .filter(|word| !word.is_empty())
-        .collect();
-    if words.is_empty() {
-        return "command".into();
-    }
-    if words[0] == "cargo" && words.len() > 1 {
-        words.truncate(2);
-    } else {
-        words.truncate(1);
-    }
-    let label: String = words.join("-");
-    label.chars().take(24).collect()
-}
-
-impl Tools {
-    /// Register a fresh background session job and start its completion watcher.
-    async fn register_background(
-        &mut self,
-        session: &shell::Session,
-        command: &str,
-        timeout: Duration,
-        permissions: &Engine,
-    ) -> Result<String, String> {
-        let (job, watch) = session
-            .background_watched(permissions, command, timeout)
-            .await?;
-        Ok(self.spawn_watcher(job, watch, command))
-    }
-
-    /// Adopt a job that already started as a foreground command and keep reporting it.
-    async fn adopt_background(&mut self, job: shell::Job, command: &str) -> Result<String, String> {
-        let watch = job.completion_watch();
-        Ok(self.spawn_watcher(job, watch, command))
-    }
-
-    /// Store the job, watch it, and return its label.
-    fn spawn_watcher(
-        &mut self,
-        job: shell::Job,
-        mut watch: tokio::sync::watch::Receiver<Option<shell::CompletedJob>>,
-        command: &str,
-    ) -> String {
-        let job_id = format!("job-{}", self.next_job_id);
-        self.next_job_id += 1;
-        let label = format!("{}-{}", job_label(command), self.next_job_id - 1);
-        if let Some(handle) = job.completion_handle() {
-            self.job_handles
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(handle);
-        }
-        self.job_labels
-            .insert(job_id.clone(), (label.clone(), command.to_owned()));
-        self.jobs.insert(job_id.clone(), job);
-        let completed = self.completed.clone();
-        let completion_notify = self.completion_notify.clone();
-        let watcher_label = label.clone();
-        let watcher_command = command.to_owned();
-        tokio::spawn(async move {
-            // Wait for the worker to publish its outcome; no polling involved.
-            if watch.changed().await.is_err() {
-                return;
-            }
-            let Some(outcome) = watch.borrow_and_update().clone() else {
-                return;
-            };
-            let is_error = shell::Job::failed(&outcome);
-            let describe = shell::Job::describe(&outcome);
-            let mut text = outcome.output;
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
-            }
-            if outcome.truncated {
-                text.push_str("[output truncated]\n");
-            }
-            text.push_str(&format!("[{describe}]"));
-            completed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(BackgroundCompletion {
-                    label: watcher_label,
-                    command: watcher_command,
-                    output: text,
-                    is_error,
-                    exit_code: outcome.exit_code,
-                    timed_out: outcome.timed_out,
-                    duration_ms: outcome.elapsed_ms,
-                });
-            completion_notify.notify_one();
-        });
-        label
-    }
-}
+const DEFAULT_SHELL_TIMEOUT_SECONDS: u64 = 600;
+const MAX_SHELL_TIMEOUT_SECONDS: u64 = 86_400;
+const MAX_JOB_WAIT_MS: u64 = 30_000;
 
 impl Tools {
     /// Create a tool executor at a canonical workspace root.
@@ -173,17 +46,30 @@ impl Tools {
         Self {
             permissions,
             read_state: BTreeMap::new(),
-            jobs: BTreeMap::new(),
-            next_job_id: 1,
-            job_handles: Arc::new(Mutex::new(Vec::new())),
-            completed: Arc::new(Mutex::new(Vec::new())),
-            completion_notify: Arc::new(tokio::sync::Notify::new()),
-            job_labels: BTreeMap::new(),
+            jobs: shell_jobs::Jobs::default(),
+            memory: None,
             todos: crate::agent::agency::TodoList::new(),
             approved_shell_prefixes: Vec::new(),
             shell_selection: "auto".into(),
+            wait_for_shell_completion: false,
             hooks: Vec::new(),
             mcp_stdio: BTreeMap::new(),
+        }
+    }
+
+    /// Attach the native operator-approved memory store.
+    pub fn set_memory(&mut self, memory: crate::memory::Memory) {
+        self.memory = Some(memory);
+    }
+
+    /// Native memory for this workspace, if initialized.
+    pub fn memory(&self) -> Option<&crate::memory::Memory> {
+        self.memory.as_ref()
+    }
+
+    pub(crate) fn add_memory_secret(&mut self, secret: crate::credentials::Secret) {
+        if let Some(memory) = &mut self.memory {
+            memory.add_secret(secret);
         }
     }
 
@@ -197,33 +83,35 @@ impl Tools {
         &self.hooks
     }
 
+    /// Local control for moving the running foreground shell into the background.
+    pub fn foreground_shell_control(&self) -> ForegroundShellControl {
+        self.jobs.control()
+    }
+
     /// Shared completion handles for reporting active background jobs.
     pub fn background_handles(&self) -> Arc<Mutex<Vec<tokio::task::AbortHandle>>> {
-        self.job_handles.clone()
+        self.jobs.handles()
     }
 
-    /// Wake the interactive loop when a result is ready, including while idle.
+    /// Wake the interactive loop when a local result is ready.
     pub fn completion_notify(&self) -> Arc<tokio::sync::Notify> {
-        self.completion_notify.clone()
+        self.jobs.completion_notify()
     }
 
-    /// Take every background result that arrived since the last call.
-    ///
-    /// The agent drains this at each request boundary, so completion reaches the
-    /// conversation by itself instead of being polled for.
+    /// Set which conversation owns new background work and can query its results.
+    pub(crate) fn set_background_owner(&mut self, owner: Option<&str>) {
+        self.jobs.set_owner(owner);
+    }
+
+    /// Take local completion notices for the active session only.
     pub fn take_completed(&self) -> Vec<BackgroundCompletion> {
-        let mut completed = self.completed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *completed)
+        self.jobs.take_completed(true)
     }
 
-    /// Map a label, prefix, or internal identifier to the live job identifier.
-    fn resolve_job(&self, requested: &str) -> Option<String> {
-        if self.jobs.contains_key(requested) {
-            return Some(requested.to_owned());
-        }
-        self.job_labels.iter().find_map(|(id, (label, command))| {
-            (label == requested || command == requested).then(|| id.clone())
-        })
+    /// Take local completion notices belonging to other sessions.
+    #[cfg(test)]
+    pub(crate) fn take_inactive_completed(&self) -> Vec<BackgroundCompletion> {
+        self.jobs.take_completed(false)
     }
 
     /// Stop owned background jobs before releasing their workspace.
@@ -231,10 +119,7 @@ impl Tools {
         for (_, (_, session)) in std::mem::take(&mut self.mcp_stdio) {
             session.close().await;
         }
-        for (_, job) in std::mem::take(&mut self.jobs) {
-            job.kill().await?;
-        }
-        Ok(())
+        self.jobs.shutdown().await
     }
 
     /// Create a tool executor with an explicitly validated native shell selection.
@@ -278,7 +163,7 @@ impl Tools {
             tool(
                 "Glob",
                 "Find files by glob in the optional path (workspace by default), respecting ignore files.",
-                json!({"pattern":{"type":"string"},"path":{"type":"string"}}),
+                json!({"pattern":{"type":"string"},"path":{"type":"string"},"head_limit":{"type":"integer","minimum":1,"maximum":10000}}),
                 &["pattern"],
             ),
             tool(
@@ -289,17 +174,51 @@ impl Tools {
             ),
             tool(
                 "Bash",
-                "Execute a command in its own non-interactive shell, starting in the workspace. Each call is independent: cd and export do not persist between calls. Wait up to 10 seconds by default (adjust with yield_time_ms); if still running, return a background task label and automatically report its result. Use run_in_background for long independent work. Set timeout_seconds to limit total runtime. Do not poll for background results.",
-                json!({"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1},"yield_time_ms":{"type":"integer","minimum":250,"maximum":30000},"run_in_background":{"type":"boolean"}}),
-                &["command"],
+                "Run a command in its own non-interactive shell at the workspace root; cd and export do not persist across calls. Provide command (not job_id) to run. The command stays attached until it finishes or hits timeout_seconds (default 600). Use run_in_background: true only for independent work that should continue while you do something else. To check a background task without running a new command, provide its job_id (not command) and optional wait_ms (0–30000). The response includes status and captured output. If you need its result, wait on that same job_id; do not rerun it or start a separate wait command.",
+                json!({
+                    "command":{"type":"string","description":"Shell command to run; omit when checking a job"},
+                    "timeout_seconds":{"type":"integer","minimum":1,"maximum":MAX_SHELL_TIMEOUT_SECONDS},
+                    "run_in_background":{"type":"boolean","description":"Explicitly run the new command as a background task"},
+                    "job_id":{"type":"string","description":"Existing task label; omit when running a command"},
+                    "wait_ms":{"type":"integer","minimum":0,"maximum":MAX_JOB_WAIT_MS,"description":"How long to wait for this existing job before returning status; zero checks immediately"}
+                }),
+                &[],
             ),
             tool(
                 "KillShell",
-                "Stop a running background task by its label, for example `cargo-build-1`.",
+                "Cancel a background task owned by this conversation by its label, for example `cargo-build-1`.",
                 json!({"job_id":{"type":"string","description":"Task label returned when it started"}}),
                 &["job_id"],
             ),
         ]
+    }
+
+    // A subagent already runs independently of the parent. Its shell result
+    // must arrive in its own tool response, rather than a parent-style wake.
+    pub(crate) fn for_subagent(permissions: Engine) -> Self {
+        let mut tools = Self::new(permissions);
+        tools.wait_for_shell_completion = true;
+        tools
+    }
+
+    pub(crate) fn subagent_definitions() -> Vec<Tool> {
+        Self::definitions()
+            .into_iter()
+            .filter_map(|mut tool| match tool.name.as_str() {
+                "KillShell" => None,
+                "Bash" => {
+                    tool.description = "Execute a command in its own non-interactive shell, starting in the workspace. Each call waits for completion; the default timeout is 10 minutes. Use timeout_seconds for a different limit. Shell state does not persist between calls.".into();
+                    if let Some(properties) = tool.input_schema["properties"].as_object_mut() {
+                        properties.remove("run_in_background");
+                        properties.remove("job_id");
+                        properties.remove("wait_ms");
+                    }
+                    tool.input_schema["required"] = json!(["command"]);
+                    Some(tool)
+                }
+                _ => Some(tool),
+            })
+            .collect()
     }
 
     fn new_shell(&self) -> Result<shell::Session, String> {
@@ -366,8 +285,6 @@ impl Tools {
         input: &Value,
         approved: bool,
     ) -> Result<String, String> {
-        self.jobs.retain(|_, job| !job.is_finished());
-        self.job_labels.retain(|id, _| self.jobs.contains_key(id));
         match name {
             "TodoWrite" => return self.todos.update_from_value(input),
             "McpCall" => {
@@ -487,8 +404,31 @@ impl Tools {
                 .map(bound);
             }
             "Bash" => {
-                if self.jobs.len() >= 64 {
-                    return Err("too many running background commands; wait for one to finish or use KillShell".into());
+                let supplied = |key| input.get(key).filter(|value| !value.is_null());
+                if supplied("job_id").is_some() {
+                    if self.wait_for_shell_completion {
+                        return Err("Background jobs are not available to subagents.".into());
+                    }
+                    if ["command", "timeout_seconds", "run_in_background"]
+                        .iter()
+                        .any(|key| supplied(key).is_some())
+                    {
+                        return Err(
+                            "Use job_id and optional wait_ms without command arguments.".into()
+                        );
+                    }
+                    let requested = required(input, "job_id")?;
+                    let wait = supplied("wait_ms")
+                        .map_or(Some(0), Value::as_u64)
+                        .filter(|&value| value <= MAX_JOB_WAIT_MS)
+                        .ok_or("wait_ms must be an integer between 0 and 30000")?;
+                    return self
+                        .jobs
+                        .report(requested, Duration::from_millis(wait))
+                        .await;
+                }
+                if supplied("wait_ms").is_some() {
+                    return Err("wait_ms requires a job_id.".into());
                 }
                 let command = required(input, "command")?;
                 let mut shell_permissions = self.permissions.clone();
@@ -507,69 +447,27 @@ impl Tools {
                         .allow
                         .push(crate::perm::Rule::parse("Bash(**)")?);
                 }
-                let timeout = input["timeout_seconds"]
-                    .as_u64()
-                    .map(Duration::from_secs)
-                    .unwrap_or(Duration::MAX);
-                if input["run_in_background"].as_bool().unwrap_or(false) {
-                    let bg_session = self.new_shell()?;
-                    let label = self
-                        .register_background(&bg_session, command, timeout, &shell_permissions)
-                        .await?;
-                    return Ok(format!(
-                        "Started background command {label} (`{command}`). Its result will appear in the conversation automatically; continue with other work meanwhile. Use KillShell to stop it."
-                    ));
-                }
+                let timeout = supplied("timeout_seconds")
+                    .map_or(Some(DEFAULT_SHELL_TIMEOUT_SECONDS), Value::as_u64)
+                    .filter(|value| (1..=MAX_SHELL_TIMEOUT_SECONDS).contains(value))
+                    .ok_or("timeout_seconds must be an integer between 1 and 86400")?;
                 let session = self.new_shell()?;
-                let mut job = session
-                    .background(&shell_permissions, command, timeout)
-                    .await?;
-                let wait = input["yield_time_ms"].as_u64().unwrap_or(10_000);
-                let wait = if cfg!(windows) {
-                    wait.max(10_000)
-                } else {
-                    wait
-                };
-                let wait = wait.clamp(250, 30_000);
-                job.wait_ready(Duration::from_millis(wait)).await;
-                if !job.is_finished() {
-                    let initial = job.poll()?;
-                    let label = self.adopt_background(job, command).await?;
-                    return Ok(bound(format!(
-                        "Command still running as background task {label}. Its result will appear in the conversation automatically; continue with other work meanwhile.\n{initial}"
-                    )));
-                }
-                let out = job.wait().await?;
-                let mut text = out.output;
-                if out.timed_out {
-                    text.push_str("\n[command timed out]");
-                } else if let Some(code) = out.exit_code {
-                    if code != 0 {
-                        text.push_str(&format!("\n[exit code: {code}]"));
-                    }
-                }
-                if out.truncated {
-                    text.push_str("\n[output truncated]");
-                }
-                return Ok(bound(text));
+                // Older clients may still send yield_time_ms. It no longer detaches a command.
+                return self
+                    .jobs
+                    .execute(
+                        &session,
+                        &shell_permissions,
+                        command,
+                        Duration::from_secs(timeout),
+                        input["run_in_background"].as_bool().unwrap_or(false),
+                        self.wait_for_shell_completion,
+                    )
+                    .await;
             }
             "KillShell" => {
                 let requested = required(input, "job_id")?;
-                let job_id = self
-                    .resolve_job(requested)
-                    .ok_or_else(|| format!("unknown background task: {requested}"))?;
-                let label = self
-                    .job_labels
-                    .get(&job_id)
-                    .map(|(label, _)| label.clone())
-                    .unwrap_or_else(|| job_id.clone());
-                let job = self
-                    .jobs
-                    .remove(&job_id)
-                    .ok_or_else(|| format!("unknown background task: {requested}"))?;
-                self.job_labels.remove(&job_id);
-                job.kill().await?;
-                return Ok(format!("Stopped background task {label}"));
+                return self.jobs.cancel(requested).await;
             }
             _ => {}
         }
@@ -713,15 +611,46 @@ fn required<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing string argument: {key}"))
 }
 
-fn bound(mut output: String) -> String {
-    if output.len() > 100_000 {
-        let mut end = 100_000;
+fn foreground_shell_result(output: shell::Output) -> Result<String, String> {
+    let failure = if output.timed_out {
+        Some("\n[command timed out]".to_owned())
+    } else {
+        output
+            .exit_code
+            .filter(|&code| code != 0)
+            .map(|code| format!("\n[exit code: {code}]"))
+    };
+    let text = bound_with_notice(
+        output.output,
+        output.truncated,
+        failure.as_deref().unwrap_or_default(),
+    );
+    match failure {
+        Some(_) => Err(text),
+        None => Ok(text),
+    }
+}
+
+fn bound(output: String) -> String {
+    bound_with_notice(output, false, "")
+}
+
+// Reserve space for both truncation and the caller's status/limit message so
+// that shortening an already-capped payload cannot hide its outcome.
+fn bound_with_notice(mut output: String, already_truncated: bool, notice: &str) -> String {
+    const TRUNCATED: &str = "\n[output truncated]";
+    let payload_limit = shell::OUTPUT_LIMIT.saturating_sub(notice.len());
+    if already_truncated || output.len() > payload_limit {
+        let mut end = output
+            .len()
+            .min(payload_limit.saturating_sub(TRUNCATED.len()));
         while !output.is_char_boundary(end) {
             end -= 1;
         }
         output.truncate(end);
-        output.push_str("\n[output truncated]");
+        output.push_str(TRUNCATED);
     }
+    output.push_str(notice);
     output
 }
 
@@ -754,7 +683,7 @@ fn search(root: &Path, name: &str, input: &Value, permissions: &Engine) -> Resul
         None
     };
     let mut output = Vec::new();
-    let limit = input["head_limit"].as_u64().unwrap_or(1000).min(10000) as usize;
+    let limit = input["head_limit"].as_u64().unwrap_or(1000).clamp(1, 10000) as usize;
     for entry in ignore::WalkBuilder::new(search_root.as_deref().unwrap_or(root))
         .hidden(false)
         .follow_links(false)
@@ -797,13 +726,15 @@ fn search(root: &Path, name: &str, input: &Value, permissions: &Engine) -> Resul
             if let Ok(text) = std::str::from_utf8(&bytes) {
                 for (index, line) in text.lines().enumerate() {
                     if regex.is_match(line) {
-                        output.push(format!(
-                            "{}:{}:{}",
-                            display_path,
-                            index + 1,
-                            line.chars().take(2000).collect::<String>()
-                        ));
-                        if output.len() >= limit {
+                        let mut characters = line.chars();
+                        let preview = characters.by_ref().take(2000).collect::<String>();
+                        let notice = if characters.next().is_some() {
+                            " [line truncated]"
+                        } else {
+                            ""
+                        };
+                        output.push(format!("{}:{}:{preview}{notice}", display_path, index + 1,));
+                        if output.len() > limit {
                             break;
                         }
                     }
@@ -812,12 +743,77 @@ fn search(root: &Path, name: &str, input: &Value, permissions: &Engine) -> Resul
         } else {
             output.push(display_path.to_string());
         }
-        if output.len() >= limit {
+        if output.len() > limit {
             break;
         }
     }
+    let notice = if output.len() > limit {
+        output.truncate(limit);
+        format!("\n[more matches omitted at {limit}; narrow the search]")
+    } else {
+        String::new()
+    };
     if name == "Glob" {
         output.sort();
     }
-    Ok(bound(output.join("\n")))
+    Ok(bound_with_notice(output.join("\n"), false, &notice))
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod background_owner_tests {
+    use super::*;
+    use crate::perm::Mode;
+
+    #[tokio::test]
+    async fn active_and_completed_jobs_are_visible_to_their_owner_only() {
+        let project = tempfile::tempdir().unwrap();
+        let project = project.path().canonicalize().unwrap();
+        let mut tools = Tools::new(Engine::new(&project, Mode::Bypass).unwrap());
+        let control = tools.foreground_shell_control();
+        tools.set_background_owner(Some("original-chat"));
+        tools
+            .execute(
+                "Bash",
+                &json!({
+                    "command": "sleep 0.5; printf origin-result",
+                    "run_in_background": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(control.running_background_count(), 1);
+        tools.set_background_owner(Some("different-chat"));
+        assert_eq!(control.running_background_count(), 0);
+        for id in ["sleep-1", "job-1"] {
+            for name in ["Bash", "KillShell"] {
+                let error = tools
+                    .execute(name, &json!({"job_id":id}))
+                    .await
+                    .unwrap_err();
+                assert_eq!(error, format!("Unknown background task: {id}"));
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), tools.completion_notify().notified())
+            .await
+            .unwrap();
+        assert!(tools.take_completed().is_empty());
+        let mut other = tools.take_inactive_completed();
+        assert_eq!(other.len(), 1);
+        let job = other.pop().unwrap();
+        assert_eq!(job.owner.as_deref(), Some("original-chat"));
+        assert!(job.transcript_note().contains("origin-result"));
+        assert!(tools
+            .execute("Bash", &json!({"job_id":"sleep-1"}))
+            .await
+            .is_err());
+        tools.set_background_owner(Some("original-chat"));
+        let result = tools
+            .execute("Bash", &json!({"job_id":"sleep-1"}))
+            .await
+            .unwrap();
+        assert!(result.contains("origin-result"));
+        assert!(result.contains("succeeded (exit 0)"));
+        tools.shutdown().await.unwrap();
+    }
 }

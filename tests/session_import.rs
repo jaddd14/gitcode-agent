@@ -147,7 +147,7 @@ fn inline_attachments_survive_import_resume_and_all_provider_encoders() {
         .iter()
         .any(|c| matches!(c, Content::Image {media_type,..} if media_type == "image/jpeg")));
     assert!(messages[2].content.iter().any(
-        |c| matches!(c, Content::Text { text } if text.contains("только в исходном журнале"))
+        |c| matches!(c, Content::Text { text } if text.contains("only in the original transcript"))
     ));
     assert!(messages[3]
         .content

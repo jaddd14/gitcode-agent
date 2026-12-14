@@ -199,6 +199,17 @@ async fn truncated_answer_continues_instead_of_failing_the_turn() {
     .unwrap()
     .unwrap();
     assert_eq!(outcome.text, "first half second half done");
+    let assistant_chunks = outcome
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::Assistant)
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            Content::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(assistant_chunks, ["first half ", "second half ", "done"]);
     assert_eq!(outcome.requests, 3);
     server.await.unwrap();
 }
