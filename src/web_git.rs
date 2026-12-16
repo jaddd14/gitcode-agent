@@ -199,6 +199,17 @@ impl WebFetcher {
         if !resp.status().is_success() {
             return Err(format!("WebFetch HTTP {}", resp.status().as_u16()));
         }
+        let is_html = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_none_or(|media_type| {
+                matches!(
+                    media_type.trim().to_ascii_lowercase().as_str(),
+                    "text/html" | "application/xhtml+xml"
+                )
+            });
         use futures_util::StreamExt;
         let mut stream = resp.bytes_stream();
         let mut bytes = Vec::new();
@@ -218,7 +229,11 @@ impl WebFetcher {
             }
             text.truncate(end);
         }
-        let md = html_to_markdown(&text);
+        let md = if is_html {
+            html_to_markdown(&text)
+        } else {
+            text
+        };
         let wrapped = wrap_untrusted_web(url, &md);
         if let Ok(mut guard) = self.cache.lock() {
             guard.insert(url.to_owned(), (Instant::now(), wrapped.clone()));
