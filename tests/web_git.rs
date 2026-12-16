@@ -75,6 +75,35 @@ async fn search_rejects_oversized_response() {
 }
 
 #[tokio::test]
+async fn webfetch_preserves_non_html_content() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let body = "Use Vec<String> when x < y and z > w.\n";
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = [0; 2048];
+        let _ = socket.read(&mut bytes).await.unwrap();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    let fetcher = WebFetcher::new(DomainPolicy::default(), Duration::from_secs(900)).unwrap();
+    let output = fetcher
+        .fetch(&format!("http://{addr}/plain"))
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert!(output.contains(body), "{output}");
+}
+
+#[tokio::test]
 async fn webfetch_markdown_redirects_search_and_git_repo_work() {
     let policy = DomainPolicy {
         allowed: BTreeSet::from(["example.com".into()]),
