@@ -82,11 +82,7 @@ impl Memory {
 
     /// Register a known credential without writing it.
     pub fn add_secret(&mut self, secret: Secret) {
-        if !self
-            .secrets
-            .iter()
-            .any(|value| value.expose() == secret.expose())
-        {
+        if !self.secrets.contains(&secret) {
             self.secrets.push(secret);
         }
     }
@@ -262,6 +258,25 @@ mod tests {
         assert!(same.read(Scope::Project).unwrap().is_empty());
         assert_eq!(remember_request("ЗАПОМНИ, ЧТО метры"), Some("метры"));
         assert_eq!(remember_request("Example: remember that value"), None);
+    }
+
+    #[test]
+    fn memory_tracks_changed_fallbacks_even_with_the_same_primary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let mut memory = Memory::open(&home, &home).unwrap();
+        memory.add_secret(Secret::new("common-primary".into()));
+        memory.add_secret(Secret::from_file(
+            "common-primary\nolder-alternative".into(),
+        ));
+        memory.add_secret(Secret::from_file(
+            "common-primary\nnewer-alternative".into(),
+        ));
+        memory
+            .save(Scope::Account, "older-alternative newer-alternative")
+            .unwrap();
+        let saved = fs::read_to_string(memory.file(Scope::Account)).unwrap();
+        assert_eq!(saved, "[REDACTED] [REDACTED]");
     }
 
     #[cfg(unix)]

@@ -1,11 +1,18 @@
 //! M8 storage and confined memory coverage, using only disposable explicit homes.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use gitcode::credentials;
 mod provider {
     pub use gitcode::provider::canonical;
 }
 #[path = "../src/session/memory.rs"]
 mod memory;
+#[path = "../src/session/title.rs"]
+#[allow(dead_code)] // Integration tests exercise persisted titles, not the provider refinements.
+pub(crate) mod title;
+mod session {
+    pub(crate) use crate::title;
+}
 #[path = "../src/session/store.rs"]
 #[allow(dead_code)] // This isolated path-level suite exercises only part of the store API.
 mod store;
@@ -416,6 +423,98 @@ async fn blocking_api_can_be_used_from_spawn_blocking_and_parallel_appends_are_s
 }
 
 #[test]
+fn whole_session_batch_is_recovered_or_ignored_and_retries_deduplicate() {
+    let f = Fixture::new();
+    let store = f.store();
+    let s = store.create("Batch integrity", None).unwrap();
+    let prompt = Message::text(Role::User, "existing prompt");
+    store.append(&s.id, &prompt).unwrap();
+    let step = Message::text(Role::Assistant, "saved result");
+    let end = Message::text(Role::User, "next question");
+    let messages = [step.clone(), end.clone()];
+    store.append_checked(&s.id, 1, &messages).unwrap();
+    store.append_checked(&s.id, 1, &messages).unwrap();
+    assert!(store
+        .append_checked(
+            &s.id,
+            1,
+            &[Message::text(Role::Assistant, "stale other result")]
+        )
+        .is_err());
+    assert_eq!(
+        store.resume(&s.id).unwrap().messages,
+        [prompt.clone(), step, end]
+    );
+    let path = f.path(&store, &s.id);
+    let metadata = fs::metadata(&path).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(metadata.len() - 2)
+        .unwrap();
+    let recovered = store.resume(&s.id).unwrap();
+    assert!(recovered.interrupted_bytes > 0);
+    assert_eq!(recovered.messages, [prompt]);
+    store.append_checked(&s.id, 1, &messages).unwrap();
+    assert_eq!(store.resume(&s.id).unwrap().messages.len(), 3);
+}
+
+#[test]
+fn a_chat_has_only_one_live_writer_and_can_reopen_after_release() {
+    let f = Fixture::new();
+    let first = f.store();
+    let second = f.store();
+    let chat = first.create("Shared", None).unwrap();
+    let lease = first.claim_writer(&chat.id).unwrap();
+    assert!(second.claim_writer(&chat.id).is_err());
+    assert_eq!(second.resume(&chat.id).unwrap().id, chat.id);
+    drop(lease);
+    assert!(second.claim_writer(&chat.id).is_ok());
+}
+
+#[test]
+fn cold_edges_show_recent_legacy_and_grouped_records_but_do_not_validate_middle() {
+    let f = Fixture::new();
+    let writer = f.store();
+    let chat = writer.create("Large named chat", None).unwrap();
+    let path = f.path(&writer, &chat.id);
+    // Complete ordinary records in a journal wider than both preview windows.
+    let rows = (0..220)
+        .map(|id| Message::text(Role::User, format!("{id:03} {}", "x".repeat(2_100))))
+        .collect::<Vec<_>>();
+    writer.append_many(&chat.id, &rows[..110]).unwrap();
+    writer.append_many(&chat.id, &rows[110..]).unwrap();
+    let exact = Message::text(Role::Assistant, "last complete legacy record");
+    writer.append(&chat.id, &exact).unwrap();
+    let mut dirty = OpenOptions::new().append(true).open(&path).unwrap();
+    dirty.write_all(b"{\"type\": ").unwrap();
+    drop(dirty);
+    let before = fs::read(&path).unwrap();
+    let cold = f.store();
+    let listed = cold.preview_listing().unwrap();
+    assert_eq!(listed.sessions.len(), 1);
+    assert_eq!(listed.sessions[0].metadata.title, "Large named chat");
+    assert_eq!(
+        listed.sessions[0].message_count,
+        store::UNCOUNTED_SESSION_MESSAGES
+    );
+    let recent = cold.preview_recent(&chat.id, 96).unwrap();
+    assert_eq!(recent.len(), 96);
+    assert_eq!(recent.first(), Some(&rows[125]));
+    assert_eq!(recent.last(), Some(&exact));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let mut broken = before;
+    let line = broken.iter().position(|&b| b == b'\n').unwrap() + 1;
+    broken[line] = b'!';
+    fs::write(&path, broken).unwrap();
+    // The full canonical reader must still reject the invalid committed row.
+    assert!(cold
+        .resume_cancelable(&chat.id, &std::sync::atomic::AtomicBool::new(false))
+        .is_err());
+}
+
+#[test]
 fn memory_hierarchy_fallback_imports_and_override_order() {
     let f = Fixture::new();
     let cwd = f.project.join("src/nested");
@@ -555,90 +654,187 @@ fn old_generic_titles_are_never_backfilled_for_the_picker() {
 }
 
 #[test]
-fn fresh_titles_are_durable_safe_and_do_not_override_manual_edits() {
+fn append_does_not_invent_or_persist_a_chat_title() {
     let f = Fixture::new();
     let store = f.store();
     let session = store.create_auto(Some("main".into())).unwrap();
+    let first = "привет как твои дела что делаешь?";
+    let second = "Исправь чтение CSV: импорт ломается на заголовках в кавычках.";
     store
-        .append(&session.id, &Message::text(Role::User, "Hello!"))
+        .append_many(
+            &session.id,
+            &[
+                Message::text(Role::User, first),
+                Message::text(Role::Assistant, "reply"),
+                Message::text(Role::User, second),
+            ],
+        )
+        .unwrap();
+    let journal = fs::read_to_string(f.path(&store, &session.id)).unwrap();
+    assert!(!journal.contains("\"auto_title\":"));
+    assert_eq!(
+        store.resume(&session.id).unwrap().metadata.title,
+        "New chat"
+    );
+    assert_eq!(
+        store.preview_listing().unwrap().sessions[0].metadata.title,
+        first
+    );
+    store.select_latest_preview(&session.id).unwrap();
+    assert_eq!(
+        f.store().preview_listing().unwrap().sessions[0]
+            .metadata
+            .title,
+        second
+    );
+    assert_eq!(
+        fs::read_to_string(f.path(&store, &session.id)).unwrap(),
+        journal
+    );
+}
+
+#[test]
+fn a_manual_edit_wins_over_a_late_result_even_if_the_name_is_unchanged() {
+    let f = Fixture::new();
+    let store = f.store();
+    let session = store.create_auto(None).unwrap();
+    store
+        .append(&session.id, &Message::text(Role::User, "Hi"))
+        .unwrap();
+    store.rename(&session.id, "New chat").unwrap();
+    store
+        .save_model_title(&session.id, "A late reply".into())
         .unwrap();
     assert_eq!(
         store.resume(&session.id).unwrap().metadata.title,
         "New chat"
     );
-    store
-        .append(
-            &session.id,
-            &Message::text(
-                Role::User,
-                "Исправь тесты.\nAuthorization: Bearer synthetic-secret\u{1b}[7m",
-            ),
-        )
-        .unwrap();
     assert_eq!(
-        store.resume(&session.id).unwrap().metadata.title,
-        "Исправление · Тесты"
+        store.preview_listing().unwrap().sessions[0].metadata.title,
+        "New chat"
     );
     assert_eq!(
-        store.list_nonempty().unwrap()[0].metadata.title,
-        "Исправление · Тесты"
+        store.rename(&session.id, "  Build\u{202e}notes ").unwrap(),
+        "Build notes"
     );
-    store
-        .append(
-            &session.id,
-            &Message::text(Role::User, "Add documentation."),
-        )
-        .unwrap();
-    assert_eq!(
-        store.resume(&session.id).unwrap().metadata.title,
-        "Исправление · Тесты"
-    );
-
-    let named = store.create_auto(None).unwrap();
-    store.update_metadata(&named.id, "New chat", None).unwrap();
-    store
-        .append(&named.id, &Message::text(Role::User, "Fix Windows build."))
-        .unwrap();
-    assert_eq!(store.resume(&named.id).unwrap().metadata.title, "New chat");
 }
 
 #[test]
-fn semantic_title_claim_is_once_and_a_manual_edit_wins_even_with_the_same_title() {
-    let store = Fixture::new();
-    let store = store.store();
-    let new = store.create_auto(None).unwrap();
-    let ask = Message::text(
-        Role::User,
-        "Please plan a welcoming community garden itinerary for retired volunteers.",
-    );
-    store.append(&new.id, &ask).unwrap();
-    assert_eq!(
-        store.resume(&new.id).unwrap().metadata.title,
-        "Project work"
-    );
-    assert!(!store.claim_title_refinement(&new.id, 1).unwrap());
-    assert!(store.claim_title_refinement(&new.id, 0).unwrap());
-    assert!(!store.claim_title_refinement(&new.id, 0).unwrap());
-    store
-        .update_metadata(&new.id, "Project work", None)
-        .unwrap();
-    store
-        .finish_title_refinement(&new.id, "Community garden visit".into())
-        .unwrap();
-    assert_eq!(
-        store.resume(&new.id).unwrap().metadata.title,
-        "Project work"
-    );
+fn one_naming_attempt_at_a_time_and_none_on_resume() {
+    let f = Fixture::new();
+    let store = f.store();
+    let session = store.create_auto(None).unwrap();
+    let mut budget = session.begin_title().unwrap();
+    assert_eq!(*budget, 3);
+    assert!(session.begin_title().is_none());
+    *budget -= 2;
+    drop(budget);
+    let mut retry = session.begin_title().unwrap();
+    assert_eq!(*retry, 1);
+    *retry = 0;
+    drop(retry);
+    assert!(session.begin_title().is_none());
+    assert!(store.resume(&session.id).unwrap().begin_title().is_none());
+    assert!(store
+        .create("Existing chat", None)
+        .unwrap()
+        .begin_title()
+        .is_none());
+}
 
-    let new = store.create_auto(None).unwrap();
-    store.append(&new.id, &ask).unwrap();
-    assert!(store.claim_title_refinement(&new.id, 0).unwrap());
+#[test]
+fn cold_picker_finds_names_between_oversized_messages() {
+    let f = Fixture::new();
+    let store = f.store();
+    let session = store.create_auto(None).unwrap();
+    let big = Message::text(Role::Assistant, "z".repeat(24000));
     store
-        .finish_title_refinement(&new.id, "Community garden visit".into())
+        .append(
+            &session.id,
+            &Message::text(Role::User, "привет как твои дела что делаешь?"),
+        )
+        .unwrap();
+    store.append(&session.id, &big).unwrap();
+    store
+        .save_model_title(&session.id, "Разговор о планах на сегодня".into())
+        .unwrap();
+    store.append(&session.id, &big).unwrap();
+    store
+        .save_model_title(&session.id, "other name".into())
         .unwrap();
     assert_eq!(
-        store.resume(&new.id).unwrap().metadata.title,
-        "Community garden visit"
+        f.store().preview_listing().unwrap().sessions[0]
+            .metadata
+            .title,
+        "Разговор о планах на сегодня"
     );
-    assert!(!store.claim_title_refinement(&new.id, 0).unwrap());
+    store.rename(&session.id, "Manual title").unwrap();
+    store.append(&session.id, &big).unwrap();
+    assert_eq!(
+        f.store().preview_listing().unwrap().sessions[0]
+            .metadata
+            .title,
+        "Manual title"
+    );
+    assert_eq!(
+        f.store().resume(&session.id).unwrap().metadata.title,
+        "Manual title"
+    );
+    let hint = f.path(&store, &session.id).with_extension("title-index");
+    assert!(!fs::read_to_string(&hint).unwrap().contains("Manual title"));
+    fs::write(hint, b"untrusted preview data").unwrap();
+    assert_eq!(f.store().preview_listing().unwrap().sessions.len(), 1);
+    assert_eq!(
+        f.store().resume(&session.id).unwrap().metadata.title,
+        "Manual title"
+    );
+}
+
+#[test]
+fn legacy_inline_titles_are_not_regenerated() {
+    let f = Fixture::new();
+    let store = f.store();
+    let session = store.create_auto(None).unwrap();
+    let path = f.path(&store, &session.id);
+    let mut file = OpenOptions::new().append(true).open(path).unwrap();
+    for title in ["Приветствие", "Импорт CSV"] {
+        let row = serde_json::json!({"schema_version":1,"type":"message","message":Message::text(Role::User,"Hello"),"updated_at_ms":session.metadata.created_at_ms,"auto_title":title});
+        writeln!(file, "{row}").unwrap();
+    }
+    drop(file);
+    store
+        .save_model_title(&session.id, "New title".into())
+        .unwrap();
+    let old = store.resume(&session.id).unwrap();
+    assert_eq!(old.metadata.title, "Импорт CSV");
+    assert!(old.begin_title().is_none());
+}
+
+#[test]
+fn pending_preview_does_not_expose_tool_or_sensitive_text() {
+    let f = Fixture::new();
+    let store = f.store();
+    let session = store.create_auto(None).unwrap();
+    store
+        .append_many(
+            &session.id,
+            &[
+                Message::text(Role::User, "Authorization: Bearer synthetic-only"),
+                Message::text(Role::Assistant, "Assistant output"),
+                Message::text(Role::User, "[Hook context] confidential"),
+                Message {
+                    role: Role::User,
+                    content: vec![Content::ToolResult {
+                        tool_use_id: "demo".into(),
+                        content: "Tool output".into(),
+                        is_error: false,
+                    }],
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        store.preview_listing().unwrap().sessions[0].metadata.title,
+        "New chat"
+    );
 }

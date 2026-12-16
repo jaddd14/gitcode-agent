@@ -33,6 +33,106 @@ fn text_reply(text: &str) -> String {
 }
 
 #[tokio::test]
+async fn parent_cutoff_waits_for_an_already_started_child_without_another_request() {
+    use gitcode::agent::{InputQueue, TurnCheckpoint};
+    use tokio::sync::Notify;
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let release_child = Arc::new(Notify::new());
+    let release = release_child.clone();
+    let server = tokio::spawn(async move {
+        let mut workers = Vec::new();
+        for _ in 0..3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let release = release.clone();
+            workers.push(tokio::spawn(async move {
+                let mut bytes = Vec::new();
+                let mut buf = [0; 8192];
+                let body: serde_json::Value = loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buf[..n]);
+                    if let Some(end) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&bytes[..end]);
+                        let len = headers.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        }).unwrap();
+                        if bytes.len() >= end + 4 + len {
+                            break serde_json::from_slice(&bytes[end + 4..end + 4 + len]).unwrap();
+                        }
+                    }
+                };
+                let messages = body["messages"].as_array().unwrap();
+                let first = messages[0]["content"].to_string();
+                let reply = if first.contains("CHECK_FIXTURE") {
+                    release.notified().await;
+                    text_reply("child report after parent cutoff")
+                } else if messages.len() == 1 {
+                    tool_reply(&[(
+                        "child", "Agent",
+                        serde_json::json!({"subagent_type":"explore","description":"check","prompt":"CHECK_FIXTURE"}),
+                    )])
+                } else {
+                    assert!(body["messages"].to_string().contains("started in the background"));
+                    text_reply("partial parent text").replace("end_turn", "max_tokens")
+                };
+                socket.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                ).as_bytes()).await.unwrap();
+            }));
+        }
+        for worker in workers {
+            worker.await.unwrap();
+        }
+    });
+    let mut agent = Agent {
+        client: Client::new(
+            &format!("http://{address}"),
+            None,
+            false,
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+        tools: Tools::new(Engine::new(root.path(), Mode::Default).unwrap()),
+        model: "fixture".into(),
+        system: BASE_PROMPT.into(),
+        max_turns: 2,
+        max_tokens: 128,
+        compaction: gitcode::agent::context::Compaction::new(200_000, 0.9),
+    };
+    let messages = vec![Message::text(Role::User, "Observe the fixture")];
+    let checkpoint = TurnCheckpoint::new(messages.clone());
+    let queue = InputQueue::default();
+    let (progress, mut events) = tokio::sync::mpsc::channel(64);
+    let turn = agent.run_with_steering(messages, Some(&progress), Some(&checkpoint), Some(&queue));
+    tokio::pin!(turn);
+    let outcome = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            tokio::select! {
+                result = &mut turn => break result.unwrap(),
+                Some(event) = events.recv() => {
+                    if matches!(event, Event::ResponseCommitted { ref text, .. } if text == "partial parent text") {
+                        release_child.notify_one();
+                    }
+                }
+            }
+        }
+    }).await.unwrap();
+    assert!(outcome.text.contains("partial parent text"));
+    assert!(outcome.text.contains("child report after parent cutoff"));
+    assert_eq!(outcome.requests, 3);
+    assert!(serde_json::to_string(&checkpoint.stable())
+        .unwrap()
+        .contains("child report after parent cutoff"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn children_run_in_parallel_with_isolated_context_and_enforced_read_only_tools() {
     let root = std::env::temp_dir().join(format!("gitcode-subagents-{}", std::process::id()));
     let profiles = root.join(".gitcode/agents");

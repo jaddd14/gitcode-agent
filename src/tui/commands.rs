@@ -8,7 +8,7 @@ use super::{
 use crate::{
     agent::{agency::load_agents, context, Agent},
     extensibility::{complete_slash, discover_skills, SlashCommandInfo, BUILTIN_COMMANDS},
-    mcp::{list_mcp_servers, McpServerConfig},
+    mcp::list_mcp_servers,
     perm::{Mode, Rule},
     provider::canonical::{Content, Message, Role},
     session::store::SessionStore,
@@ -35,6 +35,7 @@ pub fn description(name: &str) -> &'static str {
         "status" => "View session and project status",
         "context" => "Inspect context usage",
         "resume" => "Resume a saved session",
+        "rename" => "Name the current chat",
         "import" => "Import a Claude Code or Codex session",
         "rewind" => "Open checkpoints",
         "plan" => "Enter read-only plan mode",
@@ -732,6 +733,10 @@ pub async fn execute_command(
             );
             "/compact Reduce context"
         }
+        "rename" => {
+            body.push("Use /rename <chat name> in the active terminal session.".into());
+            "/resume Browse chats"
+        }
         "resume" => {
             let home_clone = home.clone();
             let root_clone = root.clone();
@@ -952,16 +957,15 @@ pub async fn execute_command(
                     let rows = servers
                         .into_iter()
                         .map(|(srv_name, cfg)| {
-                            let (transport, target) = match cfg {
-                                McpServerConfig::Stdio { command, .. } => ("stdio", command),
-                                McpServerConfig::Http { url, .. } => ("http", url),
-                            };
-                            vec![srv_name, transport.into(), target]
+                            vec![
+                                srv_name.escape_default().to_string(),
+                                cfg.transport().into(),
+                            ]
                         })
                         .collect::<Vec<_>>();
                     body.extend(
                         Table {
-                            headers: &["Server", "Transport", "Command / URL"],
+                            headers: &["Server", "Transport"],
                             rows: &rows,
                             numeric: &[],
                         }

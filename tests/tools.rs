@@ -25,6 +25,19 @@ async fn grep_path_limits_search_to_file_or_directory() {
         );
         assert!(!output.contains("outside"));
     }
+    for (glob, must_match) in [("*.txt", true), ("*.rs", false)] {
+        let output = tools
+            .execute(
+                "Grep",
+                &json!({"pattern":"needle", "path":"src/inside.txt", "glob":glob}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            output.contains("src/inside.txt:1:needle inside"),
+            must_match
+        );
+    }
     let external = tempfile::tempdir().unwrap();
     std::fs::write(external.path().join("external.txt"), "needle external").unwrap();
     assert!(tools
@@ -32,6 +45,61 @@ async fn grep_path_limits_search_to_file_or_directory() {
         .await
         .unwrap()
         .contains("needle external"));
+}
+
+#[tokio::test]
+async fn grep_never_reports_an_unsearched_large_file_as_no_match() {
+    let root = tempfile::tempdir().unwrap();
+    let mut large = vec![b'x'; 4 * 1024 * 1024];
+    large.extend_from_slice(b"\nneedle\n");
+    std::fs::write(root.path().join("large.txt"), large).unwrap();
+    std::fs::write(root.path().join("small.txt"), "needle\n").unwrap();
+    let mut tools = Tools::new(Engine::new(root.path(), Mode::Default).unwrap());
+    let error = tools
+        .execute("Grep", &json!({"pattern":"needle", "path":"large.txt"}))
+        .await
+        .unwrap_err();
+    assert!(error.contains("4 MiB"), "{error}");
+    let output = tools
+        .execute("Grep", &json!({"pattern":"needle"}))
+        .await
+        .unwrap();
+    assert!(output.contains("small.txt:1:needle"), "{output}");
+    assert!(
+        output.contains("search incomplete: skipped 1 file"),
+        "{output}"
+    );
+    let no_match = tools
+        .execute("Grep", &json!({"pattern":"absent"}))
+        .await
+        .unwrap();
+    assert!(no_match.contains("search incomplete"), "{no_match}");
+}
+
+#[tokio::test]
+async fn read_output_and_multiline_edit_are_compatible_on_crlf() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("crlf.txt");
+    std::fs::write(&file, b"one\r\n  two\r\nthree\r\n").unwrap();
+    let mut tools = Tools::new(Engine::new(root.path(), Mode::AcceptEdits).unwrap());
+    let read = tools
+        .execute("Read", &json!({"path":"crlf.txt","limit":2}))
+        .await
+        .unwrap();
+    assert_eq!(read, "1\tone\n2\t  two");
+    let old = read
+        .lines()
+        .map(|line| line.split_once('\t').unwrap().1)
+        .collect::<Vec<_>>()
+        .join("\n");
+    tools
+        .execute(
+            "Edit",
+            &json!({"path":"crlf.txt","old_string":old,"new_string":"four\n  five"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), b"four\r\n  five\r\nthree\r\n");
 }
 
 #[tokio::test]
@@ -375,4 +443,33 @@ async fn searches_report_omitted_matches_and_long_lines() {
         .await
         .unwrap();
     assert!(!exact.contains("more matches"), "{exact}");
+}
+
+#[tokio::test]
+async fn read_denial_applies_to_search_results_using_absolute_and_relative_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let absolute = root.join("private-absolute.txt");
+    std::fs::write(&absolute, "fixture text").unwrap();
+    std::fs::write(root.join("private-relative.txt"), "fixture text").unwrap();
+    std::fs::write(root.join("visible.txt"), "fixture text").unwrap();
+    let mut engine = Engine::new(&root, Mode::Default).unwrap();
+    engine
+        .deny
+        .push(Rule::parse(&format!("Read({})", absolute.display())).unwrap());
+    engine
+        .deny
+        .push(Rule::parse("Read(private-relative.txt)").unwrap());
+    let mut tools = Tools::new(engine);
+    let matches = tools
+        .execute("Grep", &json!({"pattern": "fixture"}))
+        .await
+        .unwrap();
+    assert!(matches.contains("visible.txt"));
+    assert!(!matches.contains("private-"));
+    let paths = tools
+        .execute("Glob", &json!({"pattern": "*.txt"}))
+        .await
+        .unwrap();
+    assert_eq!(paths, "visible.txt");
 }

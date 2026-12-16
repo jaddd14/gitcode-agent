@@ -5,7 +5,7 @@ use super::{
     widgets,
 };
 use crate::{
-    session::store::SessionSummary,
+    session::store::{SessionSummary, UNCOUNTED_SESSION_MESSAGES},
     theme::{ColorMode, Theme},
 };
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
@@ -27,6 +27,14 @@ fn age(timestamp: u64) -> String {
         1..=59 => format!("{minutes}m ago"),
         60..=1439 => format!("{}h ago", minutes / 60),
         _ => format!("{}d ago", minutes / 1440),
+    }
+}
+
+fn message_count(summary: &SessionSummary) -> String {
+    if summary.message_count == UNCOUNTED_SESSION_MESSAGES {
+        "… msgs".into()
+    } else {
+        format!("{} msgs", summary.message_count)
     }
 }
 
@@ -97,9 +105,9 @@ fn rows(
             let item = &sessions[*index];
             let title = safe(&item.metadata.title);
             let info = format!(
-                "{} · {} msgs",
+                "{} · {}",
                 age(item.metadata.updated_at_ms),
-                item.message_count
+                message_count(item)
             );
             let primary_width = if width >= 65 {
                 width
@@ -133,9 +141,9 @@ fn rows(
     if let Some(item) = results.get(selected).and_then(|index| sessions.get(*index)) {
         let branch = safe(item.metadata.branch.as_deref().unwrap_or("—"));
         let details = format!(
-            "  {} · {} msgs · branch {} · ID {}{}",
+            "  {} · {} · branch {} · ID {}{}",
             age(item.metadata.created_at_ms),
-            item.message_count,
+            message_count(item),
             branch,
             item.id,
             if item.interrupted_bytes > 0 {

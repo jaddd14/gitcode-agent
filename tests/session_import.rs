@@ -182,6 +182,13 @@ fn inline_attachments_survive_import_resume_and_all_provider_encoders() {
         chat["messages"][1]["content"][2]["file"]["file_data"],
         "data:application/pdf;base64,cGRm"
     );
+    assert_eq!(chat["messages"][2]["role"], "tool");
+    assert_eq!(chat["messages"][2]["tool_call_id"], "id1");
+    assert_eq!(chat["messages"][3]["role"], "user");
+    assert_eq!(
+        chat["messages"][3]["content"][0]["image_url"]["url"],
+        "data:image/jpeg;base64,cGhvdG8="
+    );
     let responses = openai_responses::encode(&request).unwrap();
     assert!(responses["input"]
         .as_array()

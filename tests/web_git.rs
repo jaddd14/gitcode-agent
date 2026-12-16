@@ -14,6 +14,50 @@ use web_git::{
 };
 
 #[tokio::test]
+async fn webfetch_preserves_non_html_content_and_line_spacing() {
+    let responses = [
+        (
+            "Content-Type: application/json; charset=UTF-8\r\n",
+            "{\n  \"doc\": \"Vec<T> &lt;\"\n}\n",
+            true,
+        ),
+        (
+            "Content-Type: text/plain\r\n",
+            "std::vector<Item>\n\n  example\n",
+            true,
+        ),
+        ("", "literal <Item>\n  text\n", true),
+        (
+            "",
+            "<!DOCTYPE html><html><body><h1>Page</h1></body></html>",
+            false,
+        ),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for (header, body, _) in responses {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 2048];
+            let _ = socket.read(&mut request).await.unwrap();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }
+    });
+    let policy = DomainPolicy {
+        allowed: BTreeSet::from(["127.0.0.1".into()]),
+        blocked: BTreeSet::new(),
+    };
+    let fetcher = WebFetcher::new(policy, Duration::from_secs(900)).unwrap();
+    for (index, (_, body, raw)) in responses.into_iter().enumerate() {
+        let url = format!("http://{addr}/{index}");
+        let result = fetcher.fetch(&url).await.unwrap();
+        let expected = if raw { body } else { "# Page" };
+        assert_eq!(result, wrap_untrusted_web(&url, expected));
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn search_query_is_encoded_as_one_parameter() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

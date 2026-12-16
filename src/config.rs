@@ -104,6 +104,35 @@ impl Provider {
         Ok(client)
     }
 
+    /// Fingerprint of the destination of conversation context, excluding the
+    /// profile label, model, and secret itself.
+    pub fn history_destination(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let url = crate::provider::transport::parse_base_url(&self.base_url)
+            .map_err(|_| invalid(Path::new("provider"), "base_url", "invalid provider URL"))?;
+        let mut hash = Sha256::new();
+        hash.update(b"gitcode-session-provider-v1");
+        let bearer = self
+            .auth
+            .map_or(self.protocol != Protocol::Anthropic, |auth| {
+                auth == ProviderAuth::Bearer
+            });
+        for part in [
+            url.as_str().trim_end_matches('/'),
+            match self.protocol {
+                Protocol::Anthropic => "messages",
+                Protocol::OpenaiChat => "chat",
+                Protocol::OpenaiResponses => "responses",
+            },
+            if bearer { "bearer" } else { "x-api-key" },
+            self.api_key_env.as_str(),
+        ] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
     /// Does this menu entry identify the same actual endpoint and auth settings?
     pub fn same_connection(&self, other: &Self) -> bool {
         self.name == other.name
@@ -375,6 +404,9 @@ pub fn load(
 ) -> Result<Config> {
     let mut value = toml::Value::try_from(Config::default())
         .map_err(|_| invalid(Path::new("defaults"), "root", "cannot encode defaults"))?;
+    // Keep unexpanded project values separate from the already-resolved user
+    // layer. Values overridden by a later layer need no interpolation.
+    let mut project_values = toml::Value::Table(Default::default());
     let user_path = home.join(".gitcode/config.toml");
     for (path, project_layer) in [
         (user_path.clone(), false),
@@ -444,6 +476,7 @@ pub fn load(
                             }
                         }
                     }
+                    merge(&mut project_values, layer.clone());
                 } else {
                     // Resolve trusted user settings before comparing project overrides.
                     interpolate(&mut layer, env)?;
@@ -458,25 +491,33 @@ pub fn load(
             Err(e) => return Err(io("read configuration", path, e)),
         }
     }
+    let mut literal_overrides = Overrides::new();
     for (name, key) in [
         ("GITCODE_LANGUAGE", "language"),
         ("GITCODE_MODEL", "model"),
         ("GITCODE_SHELL", "shell"),
     ] {
         if let Some(v) = env.get(name) {
-            set(&mut value, key, toml::Value::String(v.clone()))?;
+            literal_overrides.insert(key.to_owned(), toml::Value::String(v.clone()));
         }
     }
     if let Some(v) = env.get("GITCODE_MAX_TURNS") {
         let n = v
             .parse::<i64>()
             .map_err(|_| invalid(Path::new("environment"), "max_turns", "must be an integer"))?;
-        set(&mut value, "max_turns", toml::Value::Integer(n))?;
+        literal_overrides.insert("max_turns".into(), toml::Value::Integer(n));
     }
-    for (key, v) in cli {
-        set(&mut value, key, v.clone())?;
+    literal_overrides.extend(cli.clone());
+    if let Some(project_table) = project_values.as_table_mut() {
+        for key in literal_overrides.keys() {
+            project_table.remove(key);
+        }
     }
-    interpolate(&mut value, env)?;
+    interpolate(&mut project_values, env)?;
+    merge(&mut value, project_values);
+    for (key, value_override) in literal_overrides {
+        set(&mut value, &key, value_override)?;
+    }
     let config: Config = value.try_into().map_err(|_| {
         invalid(
             Path::new("resolved configuration"),
@@ -637,9 +678,48 @@ pub fn save_theme(home: &Path, choice: crate::theme::ThemeChoice) -> Result<()> 
 ///
 /// Only the profile shape is stored; the token itself stays in the private
 /// credential store under `~/.gitcode/credentials/<api_key_env>`.
-pub fn save_provider(home: &Path, mut profile: Provider) -> Result<()> {
+pub fn save_provider(home: &Path, profile: Provider) -> Result<()> {
+    save_provider_with_credential(home, profile, None)
+}
+
+/// Commit a provider together with its new credential. Existing credentials
+/// are never overwritten, and a failed profile commit rolls back a newly
+/// created credential. A temporary config is staged before touching the key.
+pub fn save_provider_with_credential(
+    home: &Path,
+    mut profile: Provider,
+    secret: Option<&crate::credentials::Secret>,
+) -> Result<()> {
+    use std::io::Write;
     let directory = home.join(".gitcode");
     let path = directory.join("config.toml");
+    let mut directory_builder = std::fs::DirBuilder::new();
+    directory_builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory_builder.mode(0o700);
+    }
+    directory_builder
+        .create(&directory)
+        .map_err(|error| io("open provider settings", &directory, error))?;
+    let lock_path = directory.join(".provider-config.lock");
+    let mut lock_options = std::fs::OpenOptions::new();
+    lock_options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock = lock_options
+        .open(&lock_path)
+        .map_err(|error| io("open provider settings lock", &lock_path, error))?;
+    lock.lock()
+        .map_err(|error| io("lock provider settings", &lock_path, error))?;
     let mut value = match std::fs::read_to_string(&path) {
         Ok(text) => text
             .parse::<toml::Value>()
@@ -662,6 +742,17 @@ pub fn save_provider(home: &Path, mut profile: Provider) -> Result<()> {
         .unwrap_or_default();
     let encoded_profile = toml::Value::try_from(profile.clone())
         .map_err(|_| invalid(&path, "provider", "cannot encode provider"))?;
+    if secret.is_some()
+        && profiles
+            .iter()
+            .any(|saved| saved.name == profile.name || saved.api_key_env == profile.api_key_env)
+    {
+        return Err(invalid(
+            &path,
+            "provider",
+            "profile name or credential was reserved by another provider",
+        ));
+    }
     profiles.retain(|saved| saved.name != profile.name);
     if profiles.len() >= 32 {
         return Err(invalid(
@@ -670,6 +761,7 @@ pub fn save_provider(home: &Path, mut profile: Provider) -> Result<()> {
             "at most 32 saved providers are allowed",
         ));
     }
+    let key_env = profile.api_key_env.clone();
     profiles.push(std::mem::take(&mut profile));
     let encoded_profiles = toml::Value::try_from(profiles)
         .map_err(|_| invalid(&path, "providers", "cannot encode providers"))?;
@@ -677,43 +769,34 @@ pub fn save_provider(home: &Path, mut profile: Provider) -> Result<()> {
     table.insert("providers".into(), encoded_profiles);
     let text = toml::to_string_pretty(&value)
         .map_err(|_| invalid(&path, "root", "cannot encode configuration"))?;
-    write_private(&directory, &path, &text).map_err(|error| io("save provider", &path, error))
-}
-
-/// Atomically replace a private configuration file owned by the operator.
-fn write_private(directory: &Path, path: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    std::fs::create_dir_all(directory)?;
-    let temporary = directory.join(format!(
-        ".config.toml.{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
+    let mut temporary = tempfile::NamedTempFile::new_in(&directory)
+        .map_err(|error| io("stage provider settings", &path, error))?;
+    if let Ok(metadata) = std::fs::metadata(&path) {
+        temporary
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(|error| io("stage provider settings", &path, error))?;
+    }
+    temporary
+        .write_all(text.as_bytes())
+        .and_then(|()| temporary.as_file().sync_all())
+        .map_err(|error| io("stage provider settings", &path, error))?;
+    if let Some(secret) = secret {
+        crate::credentials::store(home, &key_env, secret)?;
+    }
+    if let Err(error) = temporary.persist(&path) {
+        if secret.is_some() {
+            crate::credentials::remove_saved(home, &key_env)?;
+        }
+        return Err(io("save provider", &path, error.error));
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        // After the atomic replacement the profile and token both exist. Do
+        // not roll back an already-published credential on directory sync failure.
+        let _ = std::fs::File::open(&directory).and_then(|file| file.sync_all());
     }
-    let result = (|| {
-        let mut file = options.open(&temporary)?;
-        if let Ok(metadata) = std::fs::metadata(path) {
-            file.set_permissions(metadata.permissions())?;
-        }
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)?;
-        #[cfg(unix)]
-        std::fs::File::open(directory)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+    Ok(())
 }
 
 /// Standard configuration file paths for diagnostics.
@@ -923,6 +1006,108 @@ mod tests {
             value.as_str(),
             Some("${MISSING} %USERPROFILE% $HOME|$HOME ${UNTERMINATED|%USERPROFILE% $HOME ${MISSING}")
         );
+    }
+
+    #[test]
+    fn a_rejected_profile_does_not_consume_its_credential_name() {
+        let home = tempfile::tempdir().unwrap();
+        let credential = crate::credentials::Secret::new("benign-fixture-value".into());
+        for i in 0..32 {
+            save_provider(
+                home.path(),
+                Provider {
+                    name: format!("profile-{i}"),
+                    ..Provider::default()
+                },
+            )
+            .unwrap();
+        }
+        let profile = Provider {
+            name: "test-profile".into(),
+            api_key_env: "TEST_NEW_PROVIDER_KEY".into(),
+            ..Provider::default()
+        };
+        let path = home.path().join(".gitcode/config.toml");
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            save_provider_with_credential(home.path(), profile.clone(), Some(&credential)).is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(
+            crate::credentials::resolve(home.path(), &profile.api_key_env, &BTreeMap::new())
+                .unwrap()
+                .is_none()
+        );
+
+        // With a free slot, the same credential name is usable and stays
+        // out of the config file.
+        let mut settings: toml::Value = String::from_utf8(before).unwrap().parse().unwrap();
+        settings["providers"].as_array_mut().unwrap().pop();
+        std::fs::write(&path, toml::to_string(&settings).unwrap()).unwrap();
+        save_provider_with_credential(home.path(), profile.clone(), Some(&credential)).unwrap();
+        assert_eq!(
+            crate::credentials::resolve(home.path(), &profile.api_key_env, &BTreeMap::new())
+                .unwrap()
+                .unwrap()
+                .expose(),
+            credential.expose()
+        );
+        assert!(!std::fs::read_to_string(path)
+            .unwrap()
+            .contains(credential.expose()));
+    }
+
+    #[test]
+    fn history_destination_is_scoped_to_api_not_profile_label_or_model() {
+        let provider = Provider::default();
+        let baseline = provider.history_destination().unwrap();
+        let alias = Provider {
+            name: "Alias".into(),
+            model: Some("example".into()),
+            ..provider.clone()
+        };
+        assert_eq!(alias.history_destination().unwrap(), baseline);
+        let other_route = Provider {
+            base_url: "https://example.test/another-route".into(),
+            ..provider.clone()
+        };
+        assert_ne!(other_route.history_destination().unwrap(), baseline);
+        let other_protocol = Provider {
+            protocol: Protocol::OpenaiChat,
+            ..provider
+        };
+        assert_ne!(other_protocol.history_destination().unwrap(), baseline);
+    }
+
+    #[test]
+    fn load_never_reinterpolates_substituted_or_direct_values() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let user_dir = home.path().join(".gitcode");
+        std::fs::create_dir(&user_dir).unwrap();
+        std::fs::write(
+            user_dir.join("config.toml"),
+            "model = '${ALIAS}'\ntrust_project_config = true\n",
+        )
+        .unwrap();
+        let mut env = BTreeMap::from([("ALIAS".into(), "${NOT_SET}".into())]);
+        let config = load(home.path(), project.path(), &env, &Overrides::new()).unwrap();
+        assert_eq!(config.model, "${NOT_SET}");
+
+        let project_dir = project.path().join(".gitcode");
+        std::fs::create_dir(&project_dir).unwrap();
+        std::fs::write(project_dir.join("config.toml"), "model = '${ALIAS}'").unwrap();
+        let config = load(home.path(), project.path(), &env, &Overrides::new()).unwrap();
+        assert_eq!(config.model, "${NOT_SET}");
+
+        env.insert("ALIAS".into(), "plain".into());
+        std::fs::write(project_dir.join("config.toml"), "model = '${MISSING}'").unwrap();
+        env.insert("GITCODE_MODEL".into(), "${LITERAL_ENV}".into());
+        let config = load(home.path(), project.path(), &env, &Overrides::new()).unwrap();
+        assert_eq!(config.model, "${LITERAL_ENV}");
+        let cli = Overrides::from([("model".into(), toml::Value::String("${LITERAL_CLI}".into()))]);
+        let config = load(home.path(), project.path(), &env, &cli).unwrap();
+        assert_eq!(config.model, "${LITERAL_CLI}");
     }
 
     #[test]

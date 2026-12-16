@@ -41,21 +41,26 @@ GitCode is under active development. Review proposed actions and changes, and us
 
 Prebuilt archives and checksums are available on [GitHub Releases](https://github.com/jaddd14/gitcode-agent/releases). Download the archive for your operating system, verify its SHA-256 against `SHA256SUMS`, and put the `gitcode` executable on your `PATH`. The release assets also include per-user installers.
 
-The installers download the archive for the current platform, check its SHA-256 before touching your `PATH`, and fall back to GitHub Releases if the primary mirror is unavailable.
+The installers try the primary mirror, then GitHub Releases if the release metadata or archive cannot be downloaded. If the mirror already named the version, the GitHub fallback uses that same version. A malformed manifest or a mismatched SHA-256 stops installation without replacing the existing binary.
+
+Download and run the installer as separate steps. These examples start from GitHub, so they also work if the mirror cannot serve the installer itself. Inspect the downloaded script before running it.
 
 Linux (x86-64 or ARM64):
 
 ```sh
-curl -fsSL https://api.samp.team/gitcode/install.sh | sh
+curl -fLSs -o gitcode-install.sh https://github.com/jaddd14/gitcode-agent/releases/latest/download/install.sh && sh gitcode-install.sh
 ```
 
 Windows (PowerShell):
 
 ```powershell
-irm https://api.samp.team/gitcode/install.ps1 | iex
+$installer = Join-Path $PWD 'gitcode-install.ps1'
+Invoke-WebRequest -ErrorAction Stop -Uri 'https://github.com/jaddd14/gitcode-agent/releases/latest/download/install.ps1' -OutFile $installer
 ```
 
-On Windows the binary is placed in `%LOCALAPPDATA%\Programs\gitcode\bin` and added to the user `PATH`; ARM64 runs the x64 build under emulation. Restart the shell afterwards. The Linux release binaries support glibc 2.34 and newer, so they run on Ubuntu 22.04 and newer, Debian 12 and newer, and equivalent distributions.
+After reviewing the file, run `& $installer` in PowerShell. If your local execution policy blocks scripts, use the manual archive instructions above.
+
+On Windows the binary is placed in `%LOCALAPPDATA%\Programs\gitcode\bin` and added to the user `PATH`; ARM64 runs the x64 build under emulation. Restart the shell afterwards. On Linux the default destination is `$HOME/.local/bin`. If `gitcode --version` still reports an old build, use `command -v gitcode` on Linux or `Get-Command gitcode -All` on Windows to find an older copy or alias earlier in your PATH. The Linux release binaries support glibc 2.34 and newer, so they run on Ubuntu 22.04 and newer, Debian 12 and newer, and equivalent distributions.
 
 
 For a source build, install the toolchain specified in `rust-toolchain.toml` and run:
@@ -77,7 +82,7 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$PWD/scripts/zig-link-x86_64.sh" \
 python3 -I scripts/check-linux-abi.py target/x86_64-unknown-linux-gnu/release/gitcode
 ```
 
-GitCode 5.0.0 supports Linux and Windows only. There are no macOS builds or installers for this release. Interactive disconnect recovery uses tmux on Linux when available; see the [Windows guide](docs/windows.md) for psmux and other Windows requirements.
+GitCode 5.1.0 supports Linux and Windows only. There are no macOS builds or installers for this release. Interactive disconnect recovery uses tmux on Linux when available; see the [Windows guide](docs/windows.md) for psmux and other Windows requirements.
 
 ## <img src="assets/icons/spark.svg" alt="" width="20" height="20"> Get started
 
@@ -105,7 +110,7 @@ The green `ctx` bar and `/context` estimate the current model-facing prompt, inc
 
 `context_window` must match the model's available window; `compaction_threshold` controls when automatic summarization begins. Context sizes are estimates, not provider token guarantees. The recent tail is kept according to a token budget, and the summary checkpoint is reused only when it still matches the original history. `/compact` accepts optional focus instructions. See [configuration](docs/configuration.md) for costs and limits.
 
-Use `gitcode --continue` or `/resume` to return to a session. `/import` can copy supported conversations into the current project; imported source journals are retained privately. See `/help` for current commands.
+Use `gitcode --continue` or `/resume` to return to a session. In a new interactive chat, an independent request to the active provider generates a name in the language of the conversation. The request uses only eligible user text, never replies, tools or files. If naming fails, the picker can preview a safe prompt without saving it as the name. The official Anthropic endpoint uses a small model for naming; other providers use the active model unless you set `GITCODE_TITLE_MODEL`. Set `GITCODE_AUTO_TITLE=0` to disable these extra calls. `/rename <chat name>` sets a permanent manual name; old titles are not rewritten. `/import` can copy supported conversations into the current project; imported source journals are retained privately. See `/help` for current commands.
 
 ## <img src="assets/icons/shield.svg" alt="" width="20" height="20"> Security and privacy
 

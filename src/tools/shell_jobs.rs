@@ -144,6 +144,34 @@ pub(super) struct Jobs {
     notify: Arc<tokio::sync::Notify>,
 }
 
+/// Local UI access to completions while the agent is busy borrowing Tools.
+#[derive(Clone)]
+pub(crate) struct BackgroundResults {
+    control: ForegroundShellControl,
+    completed: Arc<Mutex<VecDeque<BackgroundCompletion>>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl BackgroundResults {
+    pub(crate) async fn changed(&self) {
+        self.notify.notified().await;
+    }
+
+    pub(crate) fn take(&self) -> Vec<BackgroundCompletion> {
+        self.take_for_owner(true)
+    }
+
+    fn take_for_owner(&self, active: bool) -> Vec<BackgroundCompletion> {
+        let owner = self.control.owner();
+        let mut completed = self.completed.lock().unwrap_or_else(|e| e.into_inner());
+        let (found, retained) = std::mem::take(&mut *completed)
+            .into_iter()
+            .partition(|job| (job.owner == owner) == active);
+        *completed = retained;
+        found.into()
+    }
+}
+
 impl Default for Jobs {
     fn default() -> Self {
         Self {
@@ -171,18 +199,20 @@ impl Jobs {
         self.notify.clone()
     }
 
+    pub(super) fn background_results(&self) -> BackgroundResults {
+        BackgroundResults {
+            control: self.control.clone(),
+            completed: self.completed.clone(),
+            notify: self.notify.clone(),
+        }
+    }
+
     pub(super) fn set_owner(&mut self, owner: Option<&str>) {
         self.control.state().owner = owner.map(str::to_owned);
     }
 
     pub(super) fn take_completed(&self, active: bool) -> Vec<BackgroundCompletion> {
-        let owner = self.control.owner();
-        let mut completed = self.completed.lock().unwrap_or_else(|e| e.into_inner());
-        let (found, retained) = std::mem::take(&mut *completed)
-            .into_iter()
-            .partition(|job| (job.owner == owner) == active);
-        *completed = retained;
-        found.into()
+        self.background_results().take_for_owner(active)
     }
 
     pub(super) async fn execute(

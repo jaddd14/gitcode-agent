@@ -1,15 +1,7 @@
 //! Integration tests for Milestone M10 (Extensibility: slash command registry, custom commands, skills, hooks).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-#[path = "../src/extensibility.rs"]
-mod extensibility;
-
-#[cfg(windows)]
-mod platform {
-    pub use gitcode::platform::*;
-}
-
-use extensibility::{
+use gitcode::extensibility::{
     complete_slash, complete_slash_with_custom, discover_skills, expand_command_template,
     format_skill_index, load_custom_commands, load_skill_body, run_hook, run_matching_hooks,
     ExtensionSource, HookDecision, HookEvent, HookRule, BUILTIN_COMMANDS,
@@ -71,6 +63,7 @@ fn builtin_registry_has_all_required_commands() {
         "status",
         "context",
         "resume",
+        "rename",
         "import",
         "rewind",
         "plan",
@@ -96,7 +89,7 @@ fn builtin_registry_has_all_required_commands() {
         "exit",
     ];
 
-    assert_eq!(BUILTIN_COMMANDS.len(), 35);
+    assert_eq!(BUILTIN_COMMANDS.len(), expected.len());
     let actual: HashSet<&str> = BUILTIN_COMMANDS.iter().map(|c| c.name).collect();
     for cmd in expected {
         assert!(actual.contains(cmd), "missing built-in command: /{cmd}");
@@ -113,7 +106,7 @@ fn builtin_registry_has_all_required_commands() {
 #[test]
 fn slash_completion_supports_prefix_and_fuzzy_matching() {
     let all = complete_slash("");
-    assert_eq!(all.len(), 35);
+    assert_eq!(all.len(), BUILTIN_COMMANDS.len());
 
     let co_matches = complete_slash("/co");
     let names: Vec<&str> = co_matches.iter().map(|c| c.name.as_str()).collect();
@@ -257,6 +250,19 @@ fn skills_discovery_and_progressive_disclosure_work_with_fallbacks() {
 
     let body = load_skill_body(deploy).unwrap();
     assert_eq!(body, "Step 1: Build\nStep 2: Ship");
+}
+
+#[test]
+fn skill_index_never_includes_paths_or_falls_back_to_body_text() {
+    let ws = TempWorkspace::new("skill-index");
+    let skill_dir = ws.project.join(".gitcode/skills/local-skill");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(skill_dir.join("SKILL.md"), "Internal fixture content.").unwrap();
+    let skills = discover_skills(&ws.home, &ws.project).unwrap();
+    let index = format_skill_index(&skills);
+    assert!(index.contains("local-skill: Skill local-skill (project)"));
+    assert!(!index.contains("Internal fixture content"));
+    assert!(!index.contains("SKILL.md"));
 }
 
 #[tokio::test]

@@ -4,6 +4,10 @@ The native `McpCall` tool takes `server`, `tool`, and object `arguments`. It che
 
 A stdio server is initialized on its first permitted call and reused by the same workspace tool executor. A changed server configuration replaces the connection. A failed or interrupted call discards it; the next call starts a new server, and GitCode never automatically retries a potentially side-effecting invocation. Servers must implement the MCP initialize handshake and newline-delimited JSON-RPC. Separate subagents and separate GitCode processes own separate connections. HTTP calls do not yet reuse an MCP session. There is no cross-process connection pooling or event subscription.
 
+The clients reject HTTP response bodies or individual stdio frames over 2 MiB while reading and before parsing JSON. This input limit is separate from the smaller display limit for tool results.
+
+Interactive approval shows the configured executable or HTTP origin, without credentials or raw configuration. If the server configuration changes while approval is pending, the call needs fresh approval. Both `gitcode mcp list` and `/mcp` show only server names and transports.
+
 ## Client API beyond tools
 
 Both transports (`StdioMcpClient` and `HttpMcpClient`) expose the same four methods in addition to `list_tools`/`call_tool`:

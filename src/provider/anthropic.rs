@@ -78,7 +78,11 @@ pub fn encode(request: &Request, cache: bool) -> Result<Value, String> {
                 Content::Document {media_type,data} => json!({"type":"document","source":{"type":"base64","media_type":media_type,"data":data}}),
             });
         }
-        messages.push(json!({"role":role,"content":content}));
+        // An imported or cross-provider reasoning-only record can have no
+        // portable content. Do not send an empty Messages API entry.
+        if !content.is_empty() {
+            messages.push(json!({"role":role,"content":content}));
+        }
     }
     let tools: Vec<_> = request
         .tools

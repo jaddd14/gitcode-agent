@@ -13,12 +13,20 @@ pub(super) fn receipt_label(
     theme: &Theme,
     mode: ColorMode,
 ) -> String {
+    receipt_label_from_summary(receipt.summary(), width, theme, mode)
+}
+
+fn receipt_label_from_summary(
+    (labels, failed): (Vec<String>, usize),
+    width: usize,
+    theme: &Theme,
+    mode: ColorMode,
+) -> String {
     if width == 0 {
         return String::new();
     }
     let ascii = widgets::Glyphs::detect().ascii;
     let separator = if ascii { " / " } else { " · " };
-    let (labels, failed) = receipt.summary();
     let neutral = labels.join(separator);
     let error = if failed == 0 {
         String::new()
@@ -60,6 +68,17 @@ pub(super) fn compact_receipt(
     theme: &Theme,
     mode: ColorMode,
 ) -> Vec<String> {
+    compact_summary(receipt.summary(), width, theme, mode)
+        .into_iter()
+        .collect()
+}
+
+pub(super) fn compact_summary(
+    summary: (Vec<String>, usize),
+    width: usize,
+    theme: &Theme,
+    mode: ColorMode,
+) -> Option<String> {
     let ascii = widgets::Glyphs::detect().ascii;
     let indent = " ".repeat(2.min(width.saturating_sub(12)));
     let mark = if width >= 12 {
@@ -71,14 +90,15 @@ pub(super) fn compact_receipt(
     } else {
         ""
     };
-    let label = receipt_label(receipt, width - indent.len() - mark.width(), theme, mode);
+    let label =
+        receipt_label_from_summary(summary, width - indent.len() - mark.width(), theme, mode);
     if label.is_empty() {
-        return Vec::new();
+        return None;
     }
-    vec![format!(
+    Some(format!(
         "{indent}{}{mark}{label}",
         theme::foreground(theme.transcript_chrome().structure, mode),
-    )]
+    ))
 }
 
 // These patterns supplement the exact active provider credential; arbitrary
@@ -735,7 +755,7 @@ pub(super) fn invocation(name: &str, input: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join(" · ")
         }
-        "KillShell" => value(input, &["job_id"]),
+        "KillShell" | "Background command" => value(input, &["job_id"]),
         "Glob" => value(input, &["pattern"]),
         "Grep" => {
             let pattern = value(input, &["pattern"]);

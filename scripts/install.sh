@@ -5,6 +5,7 @@ INSTALL_BASE_URL='https://api.samp.team/gitcode' # rendered-install-base
 base=${GITCODE_BASE_URL:-$INSTALL_BASE_URL}
 base=${base%/}
 repo_api=${GITCODE_GITHUB_API_URL:-https://api.github.com/repos/jaddd14/gitcode-agent/releases}
+repo_api=${repo_api%/}
 install_dir=${GITCODE_INSTALL_DIR:-${HOME:?HOME is required}/.local/bin}
 fail() { printf 'Ошибка установки: %s\n' "$*" >&2; exit 1; }
 command -v curl >/dev/null 2>&1 || fail 'Требуется curl.'
@@ -86,14 +87,17 @@ checksum_file() {
 asset=gitcode-$target.tar.gz
 url=
 sha=
+primary_available=false
 if [ -n "$version" ]; then
     url=$base/v$version/$asset
     if fetch "$base/v$version/SHA256SUMS" "$work/sums"; then
+        primary_available=true
         sha=$(awk -v name="$asset" '$2==name || $2=="*"name {print $1}' "$work/sums")
         [ -n "$sha" ] || fail 'В SHA256SUMS отсутствует архив платформы.'
     fi
 else
     if fetch "$base/latest.json" "$work/latest.json"; then
+        primary_available=true
         version=$(json_value "$work/latest.json" .version) || fail 'Некорректный latest.json.'
         version=${version#v}
         valid_version "$version" || fail 'Некорректная версия в latest.json.'
@@ -101,8 +105,8 @@ else
         sha=$(json_value "$work/latest.json" ".platforms.$target.sha256") || fail 'Нет SHA256 в latest.json.'
     fi
 fi
-# Only an unavailable primary endpoint triggers fallback, never a bad checksum.
-if [ -z "$sha" ]; then
+# Fall back for a transport failure, never for bad metadata or a bad checksum.
+resolve_github() {
     if [ -n "$version" ]; then endpoint=$repo_api/tags/v$version; else endpoint=$repo_api/latest; fi
     fetch "$endpoint" "$work/release.json" || fail 'Основной сервер и GitHub недоступны.'
     tag=$(json_value "$work/release.json" .tag_name) || fail 'Некорректный ответ GitHub.'
@@ -126,10 +130,25 @@ if [ -z "$sha" ]; then
         url=$(asset_url "$asset") || fail 'В релизе нет архива для платформы.'
     fi
     sha=$(awk -v name="$asset" '$2==name || $2=="*"name {print $1}' "$work/sums")
+}
+assert_sha() {
+    case "$sha" in *[!0-9a-fA-F]*|'') fail 'Некорректная SHA256.';; esac
+    [ "${#sha}" -eq 64 ] || fail 'Некорректная длина SHA256.'
+}
+if [ "$primary_available" = false ]; then
+    # The only candidate is GitHub if the mirror metadata could not be fetched.
+    resolve_github
+    assert_sha
+    fetch "$url" "$work/archive.tar.gz" || fail 'Не удалось скачать архив с GitHub.'
+else
+    assert_sha
+    if ! fetch "$url" "$work/archive.tar.gz"; then
+        printf 'Архив на основном сервере недоступен; проверяем ту же версию на GitHub.\n' >&2
+        resolve_github
+        assert_sha
+        fetch "$url" "$work/archive.tar.gz" || fail 'Не удалось скачать архив с GitHub.'
+    fi
 fi
-case "$sha" in *[!0-9a-fA-F]*|'') fail 'Некорректная SHA256.';; esac
-[ "${#sha}" -eq 64 ] || fail 'Некорректная длина SHA256.'
-fetch "$url" "$work/archive.tar.gz" || fail 'Не удалось скачать архив.'
 actual=$(checksum_file "$work/archive.tar.gz")
 expected=$(printf '%s' "$sha" | tr 'A-F' 'a-f')
 [ "$actual" = "$expected" ] || fail 'SHA256 не совпадает; установленный файл не изменён.'

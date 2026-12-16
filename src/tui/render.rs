@@ -759,6 +759,24 @@ impl<W: Write> Renderer<W> {
         }
     }
 
+    pub(super) fn start_replay(&mut self) {
+        if let Some(viewport) = &mut self.viewport {
+            viewport.start_replay();
+        }
+    }
+
+    pub(super) fn near_replay_start(&self) -> bool {
+        self.viewport
+            .as_ref()
+            .is_some_and(super::viewport::Viewport::near_replay_start)
+    }
+
+    pub(super) fn prepend_replay(&mut self, rows: Vec<String>) {
+        if let Some(viewport) = &mut self.viewport {
+            viewport.prepend_replay(rows);
+        }
+    }
+
     /// Apply a mouse gesture to the conversation viewport.
     pub fn mouse(&mut self, event: crossterm::event::MouseEvent) {
         if let Some(viewport) = &mut self.viewport {
@@ -1071,6 +1089,12 @@ impl<W: Write> Renderer<W> {
     pub(super) fn stage_response_rows(&mut self, rows: &[String]) {
         if let Some(viewport) = &mut self.viewport {
             viewport.append_draft(rows);
+        }
+    }
+
+    pub(super) fn set_draft_receipt(&mut self, row: Option<String>) {
+        if let Some(viewport) = &mut self.viewport {
+            viewport.set_draft_receipt(row);
         }
     }
 

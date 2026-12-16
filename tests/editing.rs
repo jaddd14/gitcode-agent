@@ -36,7 +36,7 @@ impl Workspace {
     fn seed(&mut self, name: &str, bytes: &[u8]) {
         let path = self.root.join(name);
         fs::write(&path, bytes).unwrap();
-        self.state.insert(path, bytes.to_vec());
+        self.state.insert(path, bytes);
     }
     fn run(&mut self, tool: &str, input: Value) -> Result<Vec<editing::Change>, String> {
         execute(&self.permissions, &mut self.state, tool, &input)
@@ -69,7 +69,7 @@ fn write_requires_read_and_compares_bytes_not_mtime_or_length() {
         .unwrap_err()
         .contains("externally"));
     assert_eq!(w.read("a"), b"OLD");
-    assert_eq!(w.state[&w.root.join("a")], b"old");
+    assert!(w.state.matches(&w.root.join("a"), b"old"));
 }
 
 #[test]
@@ -80,7 +80,7 @@ fn write_creates_nested_file_and_refreshes_state() {
         .unwrap();
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].before, None);
-    assert_eq!(w.state[&w.root.join("nested/a")], b"hello");
+    assert!(w.state.matches(&w.root.join("nested/a"), b"hello"));
     w.run(
         "Edit",
         json!({"path":"nested/a","old_string":"hello","new_string":"world"}),
@@ -145,21 +145,30 @@ fn edit_requires_unique_exact_nonempty_non_noop_match() {
 }
 
 #[test]
-fn edit_is_whitespace_exact_but_preserves_replacement_crlf() {
+fn edit_accepts_read_line_breaks_and_preserves_uniform_crlf() {
     let mut w = Workspace::new();
     w.seed("a", b"one\r\ntwo\r\n");
     assert!(w
         .run(
             "Edit",
-            json!({"path":"a","old_string":"one\ntwo","new_string":"x"})
+            json!({"path":"a","old_string":"one\n two","new_string":"x"})
         )
         .is_err());
     w.run(
         "Edit",
-        json!({"path":"a","old_string":"one\r\ntwo","new_string":"new\nlines"}),
+        json!({"path":"a","old_string":"one\ntwo","new_string":"new\nlines"}),
     )
     .unwrap();
     assert_eq!(w.read("a"), b"new\r\nlines\r\n");
+    w.run(
+        "MultiEdit",
+        json!({"path":"a","edits":[
+            {"old_string":"new\r\nlines","new_string":"one\ntwo"},
+            {"old_string":"one\ntwo","new_string":"third\nfourth"}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(w.read("a"), b"third\r\nfourth\r\n");
 }
 
 #[test]
@@ -270,7 +279,7 @@ fn allows_symlink_directories_and_guarded_symlink_file_targets() {
         .run("Write", json!({"path":"link","content":"x"}))
         .is_err());
     assert_eq!(w.read("a"), b"old");
-    w.state.insert(w.root.join("a"), b"old".to_vec());
+    w.state.insert(w.root.join("a"), b"old");
     w.run("Write", json!({"path":"link","content":"new"}))
         .unwrap();
     assert_eq!(w.read("a"), b"new");
@@ -327,14 +336,16 @@ fn patch_add_update_delete_move_and_state_tracking() {
     let mut w = Workspace::new();
     w.patch("*** Begin Patch\n*** Add File: a\n+first\n+second\n*** End Patch")
         .unwrap();
+    assert!(w.state.matches(&w.root.join("a"), b"first\nsecond\n"));
     w.patch("*** Begin Patch\n*** Update File: a\n*** Move to: sub/b\n@@\n first\n-second\n+third\n*** End Patch").unwrap();
     assert!(!w.root.join("a").exists());
-    assert!(!w.state.contains_key(&w.root.join("a")));
+    assert!(!w.state.matches(&w.root.join("a"), b"first\nsecond\n"));
     assert_eq!(w.read("sub/b"), b"first\nthird\n");
+    assert!(w.state.matches(&w.root.join("sub/b"), b"first\nthird\n"));
     w.patch("*** Begin Patch\n*** Delete File: sub/b\n*** End Patch")
         .unwrap();
     assert!(!w.root.join("sub/b").exists());
-    assert!(w.state.is_empty());
+    assert_eq!(w.state, ReadState::new());
 }
 
 #[test]

@@ -96,25 +96,40 @@
                 $sha = [string]$entry.sha256
             }
         }
-        if (-not $primaryAvailable) {
+        function Resolve-GitHub([string]$PinnedVersion) {
             $endpoint = "$api/latest"
-            if ($version) { $endpoint = "$api/tags/v$version" }
+            if ($PinnedVersion) { $endpoint = "$api/tags/v$PinnedVersion" }
             Get-Download $endpoint "$temp\release.json"
             $release = Get-Content -Raw -LiteralPath "$temp\release.json" | ConvertFrom-Json
             $released = ([string]$release.tag_name) -creplace '^v', ''
             Assert-Version $released
-            if ($version -and $version -cne $released) { throw 'GitHub вернул другую версию.' }
-            $version = $released
+            if ($PinnedVersion -and $PinnedVersion -cne $released) { throw 'GitHub вернул другую версию.' }
             Get-Download (Get-AssetUrl $release 'SHA256SUMS') "$temp\SHA256SUMS"
-            if (@($release.assets | Where-Object { $_.name -ceq $asset }).Count -eq 0) {
-                $asset = "gitcode-v$version-$target.zip"
+            $githubAsset = $asset
+            if (@($release.assets | Where-Object { $_.name -ceq $githubAsset }).Count -eq 0) {
+                $githubAsset = "gitcode-v$released-$target.zip"
             }
-            $url = Get-AssetUrl $release $asset
-            $sha = Get-Sum "$temp\SHA256SUMS" $asset
+            return [PSCustomObject]@{
+                Version = $released
+                Url = Get-AssetUrl $release $githubAsset
+                Sha = Get-Sum "$temp\SHA256SUMS" $githubAsset
+            }
         }
-        if ($sha -cnotmatch '^[0-9a-fA-F]{64}$') { throw 'Некорректная SHA256.' }
         $archive = Join-Path $temp 'archive.zip'
-        Get-Download $url $archive
+        if ($primaryAvailable) {
+            if ($sha -cnotmatch '^[0-9a-fA-F]{64}$') { throw 'Некорректная SHA256.' }
+            try { Get-Download $url $archive }
+            catch {
+                Write-Host 'Архив на основном сервере недоступен; проверяем ту же версию на GitHub.'
+                $primaryAvailable = $false
+            }
+        }
+        if (-not $primaryAvailable) {
+            $candidate = Resolve-GitHub $version
+            $version = $candidate.Version
+            $sha = $candidate.Sha
+            Get-Download $candidate.Url $archive
+        }
         if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $sha) {
             throw 'SHA256 не совпадает; установленный файл не изменён.'
         }

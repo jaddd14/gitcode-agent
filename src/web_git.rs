@@ -199,6 +199,18 @@ impl WebFetcher {
         if !resp.status().is_success() {
             return Err(format!("WebFetch HTTP {}", resp.status().as_u16()));
         }
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let infer_html = content_type.is_none();
+        let typed_html = content_type.is_some_and(|kind| {
+            kind.eq_ignore_ascii_case("text/html")
+                || kind.eq_ignore_ascii_case("application/xhtml+xml")
+        });
         use futures_util::StreamExt;
         let mut stream = resp.bytes_stream();
         let mut bytes = Vec::new();
@@ -218,8 +230,16 @@ impl WebFetcher {
             }
             text.truncate(end);
         }
-        let md = html_to_markdown(&text);
-        let wrapped = wrap_untrusted_web(url, &md);
+        let prefix = text.trim_start_matches('\u{feff}').trim_start();
+        let looks_like_html = ["<!doctype html", "<html>", "<html "].iter().any(|marker| {
+            prefix
+                .get(..marker.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(marker))
+        });
+        if typed_html || (infer_html && looks_like_html) {
+            text = html_to_markdown(&text);
+        }
+        let wrapped = wrap_untrusted_web(url, &text);
         if let Ok(mut guard) = self.cache.lock() {
             guard.insert(url.to_owned(), (Instant::now(), wrapped.clone()));
         }

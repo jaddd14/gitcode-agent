@@ -2,6 +2,25 @@
 
 All notable changes are documented here. This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [5.1.0]
+
+### Platform support
+
+- Linux x86-64 and ARM64, and Windows x64 (including on Windows ARM64 through x64 emulation). macOS remains unsupported.
+
+### Compatibility
+
+- 5.1.0 reads older conversation journals. 5.0.0 cannot read new atomic batch records written by 5.1.0; back up your session data before upgrading if you may need to roll back.
+
+### Added
+
+- Allow one key per line in a provider credential file. After normal retries, eligible failures can silently switch to up to five other keys for the same provider. Single-key use is unchanged.
+- Name new interactive chats in the background using a separate model request. The picker previews unnamed chats without inventing a title. Use `/rename` to set a manual name. Existing titles stay unchanged.
+
+### Fixed
+
+- Install from GitHub Releases when the mirror archive is unavailable. The installer uses the same release and still refuses an incorrect SHA-256 checksum.
+
 ## [5.0.0] - 2026-12-14
 
 ### Platform support

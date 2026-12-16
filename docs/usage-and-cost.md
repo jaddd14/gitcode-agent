@@ -1,6 +1,6 @@
 # Usage and cost
 
-CLI and TUI record validated per-request token usage, elapsed time and output tokens/second in a private JSONL ledger after completed turns. TUI counters update during streaming. `/usage` and `/cost` read the ledger; `gitcode usage --json` exposes a summary.
+CLI and TUI record validated per-request token usage, elapsed time and output tokens/second in a private JSONL ledger after completed turns. Each entry identifies the model requested and whether it ran in the main agent or a named subagent profile. TUI counters update during streaming. `/usage` and `/cost` read the ledger; `gitcode usage --json` exposes a summary.
 
 The CLI's text report uses the latest recorded session in the current workspace, when available. `gitcode usage --session <id> --period 7d --json` filters to a real session and period; also available are `today`, `30d`, `all`, and the Unix millisecond lower bound `--since`. Periods use UTC calendar days. With no filters, JSON still emits all-time totals for the ledger.
 

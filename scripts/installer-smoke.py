@@ -85,6 +85,13 @@ def main():
                 target: {"url": f"{base}/v{version}/{name}", "sha256": digest}}}
             manifest_path = web / "latest.json"
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            # This mirror has valid metadata but its archive is absent.
+            partial = web / "partial"
+            (partial / ("v" + version)).mkdir(parents=True)
+            (partial / ("v" + version) / "SHA256SUMS").write_bytes((release / "SHA256SUMS").read_bytes())
+            partial_manifest = {**manifest, "platforms": {
+                target: {"url": f"{base}/partial/v{version}/{name}", "sha256": digest}}}
+            (partial / "latest.json").write_text(json.dumps(partial_manifest), encoding="utf-8")
             api = web / "api"
             (api / "tags").mkdir(parents=True)
             metadata = json.dumps({"tag_name": "v" + version, "assets": [
@@ -118,14 +125,24 @@ def main():
                                "finally { [Environment]::SetEnvironmentVariable('Path', $savedPath, 'User') }"]
                 else:
                     command = [shell, str(web / "install.sh")]
-                for scenario in ("latest", "pinned-upgrade", "fallback-latest", "fallback-pinned"):
+                for scenario in (
+                    "latest", "pinned-upgrade", "fallback-latest", "fallback-pinned",
+                    "missing-archive-latest", "missing-archive-pinned",
+                ):
                     env.pop("GITCODE_VERSION", None)
                     env.pop("GITCODE_BASE_URL", None)
                     if "pinned" in scenario:
                         env["GITCODE_VERSION"] = "v" + version
                     if "fallback" in scenario:
                         env["GITCODE_BASE_URL"] = base + "/unavailable"
-                    run(command, env, root)
+                    if scenario.startswith("missing-archive"):
+                        env["GITCODE_BASE_URL"] = base + "/partial"
+                        # Make /latest unusable: a known version must use only /tags/v<version>.
+                        (api / "latest").write_text("{}", encoding="utf-8")
+                    try:
+                        run(command, env, root)
+                    finally:
+                        (api / "latest").write_text(metadata, encoding="utf-8")
                     assert hashlib.sha256(installed.read_bytes()).hexdigest() == hashlib.sha256(binary.read_bytes()).hexdigest()
                     assert run([str(installed), "--version"], env, root).strip() == version_output
                     print(f"PASS {shell}: {scenario}", flush=True)

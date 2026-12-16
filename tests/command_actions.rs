@@ -99,6 +99,20 @@ async fn command_actions_are_honest_permission_checked_and_isolated() {
     };
     let mut status = Status::default();
     let mut messages = vec![Message::text(Role::Assistant, "Answer for testing")];
+    gitcode::mcp::add_mcp_server(
+        &workspace.join(".mcp.json"),
+        "fixture-server",
+        gitcode::mcp::McpServerConfig::Http {
+            url: "https://example.invalid/fixture-private".into(),
+            headers: std::collections::BTreeMap::new(),
+        },
+    )
+    .unwrap();
+    let mcp_card = run("/mcp", &mut agent, &mut messages, &mut status).await;
+    assert!(mcp_card.contains("fixture-server"));
+    assert!(mcp_card.contains("http"));
+    assert!(!mcp_card.contains("fixture-private"));
+
     agent.compaction.window = 64_000;
     let context_card = run("/context", &mut agent, &mut messages, &mut status).await;
     assert!(context_card.contains("64.0k"), "{context_card}");

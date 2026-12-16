@@ -32,6 +32,10 @@ pub fn encode(request: &Request) -> Result<Value, String> {
                 _ => return Err("Chat attachment type or role is not supported".into()),
             }
         }
+        // Imported Claude tool results may carry images/PDFs or text in the
+        // same user record. Chat Completions expects the tool responses before
+        // any intervening user message, so keep the call/result pair adjacent.
+        messages.extend(results);
         if !text.is_empty() || !calls.is_empty() || has_attachments {
             let content = if has_attachments {
                 json!(parts)
@@ -44,7 +48,6 @@ pub fn encode(request: &Request) -> Result<Value, String> {
             }
             messages.push(m);
         }
-        messages.extend(results);
     }
     let tools: Vec<_> = request.tools.iter().map(|t|json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.input_schema}})).collect();
     let mut body = json!({"model":request.model,"messages":messages,"max_tokens":request.max_tokens,"stream":true,"stream_options":{"include_usage":true}});

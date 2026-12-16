@@ -45,6 +45,46 @@ fn qualify_and_parse_mcp_tool_names_and_persist_config() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn cli_mcp_list_shows_only_server_names_and_transports() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(".mcp.json");
+    add_mcp_server(
+        &path,
+        "remote",
+        McpServerConfig::Http {
+            url: "https://example.invalid/private-fixture".into(),
+            headers: BTreeMap::from([("Authorization".into(), "fixture-secret".into())]),
+        },
+    )
+    .unwrap();
+    add_mcp_server(
+        &path,
+        "local",
+        McpServerConfig::Stdio {
+            command: "fixture-command".into(),
+            args: vec!["fixture-argument".into()],
+            env: BTreeMap::from([("FIXTURE_KEY".into(), "fixture-secret".into())]),
+        },
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_gitcode"))
+        .args(["mcp", "list"])
+        .env("HOME", directory.path())
+        .env("USERPROFILE", directory.path())
+        .current_dir(directory.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["local: stdio", "remote: http"]
+    );
+}
+
 #[tokio::test]
 async fn stdio_and_http_sse_mcp_clients_execute_tools() {
     let script = concat!(

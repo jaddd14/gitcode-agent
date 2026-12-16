@@ -6,6 +6,7 @@ pub mod editing;
 pub mod shell;
 mod shell_jobs;
 
+pub(crate) use shell_jobs::BackgroundResults;
 pub use shell_jobs::{BackgroundCompletion, ForegroundShellControl};
 
 use crate::{
@@ -15,7 +16,8 @@ use crate::{
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    io::Read as _,
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -24,8 +26,8 @@ use std::{
 pub struct Tools {
     /// Effective permission policy.
     pub permissions: Engine,
-    /// Last observed file bytes; mutations must compare before overwriting.
-    pub read_state: BTreeMap<PathBuf, Vec<u8>>,
+    /// Bounded fingerprints used by the read-before-edit guard.
+    pub read_state: editing::ReadState,
     jobs: shell_jobs::Jobs,
     memory: Option<crate::memory::Memory>,
     todos: crate::agent::agency::TodoList,
@@ -34,6 +36,20 @@ pub struct Tools {
     wait_for_shell_completion: bool,
     hooks: Vec<crate::extensibility::HookRule>,
     mcp_stdio: BTreeMap<String, (crate::mcp::McpServerConfig, crate::mcp::StdioMcpSession)>,
+}
+
+pub(crate) struct PreparedMcpCall {
+    server: String,
+    tool: String,
+    resource: String,
+    arguments: Value,
+    configuration: crate::mcp::McpServerConfig,
+}
+
+impl PreparedMcpCall {
+    pub(crate) fn approval_target(&self) -> Result<String, String> {
+        self.configuration.approval_target()
+    }
 }
 
 const DEFAULT_SHELL_TIMEOUT_SECONDS: u64 = 600;
@@ -45,7 +61,7 @@ impl Tools {
     pub fn new(permissions: Engine) -> Self {
         Self {
             permissions,
-            read_state: BTreeMap::new(),
+            read_state: editing::ReadState::new(),
             jobs: shell_jobs::Jobs::default(),
             memory: None,
             todos: crate::agent::agency::TodoList::new(),
@@ -98,8 +114,13 @@ impl Tools {
         self.jobs.completion_notify()
     }
 
+    pub(crate) fn background_results(&self) -> BackgroundResults {
+        self.jobs.background_results()
+    }
+
     /// Set which conversation owns new background work and can query its results.
     pub(crate) fn set_background_owner(&mut self, owner: Option<&str>) {
+        self.read_state.clear();
         self.jobs.set_owner(owner);
     }
 
@@ -266,17 +287,127 @@ impl Tools {
     ) -> Result<String, String> {
         if !matches!(
             name,
-            "Write"
-                | "Edit"
-                | "MultiEdit"
-                | "NotebookEdit"
-                | "apply_patch"
-                | "WebFetch"
-                | "McpCall"
+            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "apply_patch" | "WebFetch"
         ) {
             return Err("tool does not support interactive approval".into());
         }
         self.execute_inner(name, input, true).await
+    }
+
+    async fn configured_mcp_server(
+        &mut self,
+        server: &str,
+    ) -> Result<crate::mcp::McpServerConfig, String> {
+        let path = self.permissions.root.join(".mcp.json");
+        let mut config = tokio::task::spawn_blocking(move || crate::mcp::load_mcp_config(&path))
+            .await
+            .map_err(|_| "cannot load MCP configuration")?
+            .map_err(|_| "invalid MCP configuration")?;
+        config.servers.remove(server).ok_or_else(|| {
+            self.mcp_stdio.remove(server);
+            "unknown MCP server".into()
+        })
+    }
+
+    pub(crate) async fn prepare_mcp_call(
+        &mut self,
+        input: &Value,
+    ) -> Result<PreparedMcpCall, String> {
+        let server = required(input, "server")?.to_owned();
+        let tool = required(input, "tool")?.to_owned();
+        let resource = crate::mcp::qualify_tool_name(&server, &tool)?;
+        if self.permissions.decide("McpCall", &resource, true) == Decision::Deny {
+            return Err("permission denied by policy".into());
+        }
+        let arguments = input
+            .get("arguments")
+            .filter(|value| value.is_object())
+            .ok_or("arguments must be an object")?
+            .clone();
+        let configuration = self.configured_mcp_server(&server).await?;
+        Ok(PreparedMcpCall {
+            server,
+            tool,
+            resource,
+            arguments,
+            configuration,
+        })
+    }
+
+    pub(crate) async fn execute_approved_mcp_call(
+        &mut self,
+        call: PreparedMcpCall,
+    ) -> Result<String, String> {
+        if self.permissions.decide("McpCall", &call.resource, true) == Decision::Deny {
+            return Err("permission denied by policy".into());
+        }
+        // Resolve once more after approval, but execute the exact snapshot the operator saw.
+        // Changes to the destination or its parameters require a fresh approval.
+        if self.configured_mcp_server(&call.server).await? != call.configuration {
+            return Err("MCP configuration changed; request approval again".into());
+        }
+        self.run_mcp_call(call, true).await
+    }
+
+    async fn run_mcp_call(
+        &mut self,
+        call: PreparedMcpCall,
+        approved: bool,
+    ) -> Result<String, String> {
+        match self.permissions.decide("McpCall", &call.resource, true) {
+            Decision::Deny => return Err("permission denied by policy".into()),
+            Decision::Ask if !approved => {
+                return Err("permission requires explicit approval".into())
+            }
+            _ => {}
+        }
+        let PreparedMcpCall {
+            server,
+            tool,
+            arguments,
+            configuration,
+            ..
+        } = call;
+        match &configuration {
+            crate::mcp::McpServerConfig::Stdio { command, args, env } => {
+                if self
+                    .mcp_stdio
+                    .get(&server)
+                    .is_some_and(|(old, _)| old != &configuration)
+                {
+                    self.mcp_stdio.remove(&server);
+                }
+                if !self.mcp_stdio.contains_key(&server) {
+                    let session = crate::mcp::StdioMcpSession::connect(
+                        command,
+                        args,
+                        env,
+                        Duration::from_secs(30),
+                    )
+                    .await
+                    .map_err(|_| "MCP server initialization failed")?;
+                    self.mcp_stdio
+                        .insert(server.clone(), (configuration, session));
+                }
+                // On cancellation, dropping the in-flight session kills its process.
+                let (configuration, mut session) = self
+                    .mcp_stdio
+                    .remove(&server)
+                    .ok_or("MCP session unavailable")?;
+                let result = session.call_tool(&tool, arguments).await;
+                if result.is_ok() {
+                    self.mcp_stdio.insert(server, (configuration, session));
+                }
+                result.map_err(crate::mcp::tool_error)
+            }
+            crate::mcp::McpServerConfig::Http { url, headers } => {
+                self.mcp_stdio.remove(&server);
+                crate::mcp::HttpMcpClient::new(url, headers.clone(), Duration::from_secs(30))?
+                    .call_tool(&tool, arguments)
+                    .await
+                    .map_err(crate::mcp::tool_error)
+            }
+        }
     }
 
     async fn execute_inner(
@@ -288,82 +419,17 @@ impl Tools {
         match name {
             "TodoWrite" => return self.todos.update_from_value(input),
             "McpCall" => {
-                let server = required(input, "server")?.to_owned();
-                let tool = required(input, "tool")?.to_owned();
-                let resource = crate::mcp::qualify_tool_name(&server, &tool)?;
+                let resource = crate::mcp::qualify_tool_name(
+                    required(input, "server")?,
+                    required(input, "tool")?,
+                )?;
                 match self.permissions.decide("McpCall", &resource, true) {
                     Decision::Deny => return Err("permission denied by policy".into()),
-                    Decision::Ask if !approved => {
-                        return Err("permission requires explicit approval".into())
-                    }
-                    _ => {}
+                    Decision::Ask => return Err("permission requires explicit approval".into()),
+                    Decision::Allow => {}
                 }
-                let arguments = input
-                    .get("arguments")
-                    .filter(|value| value.is_object())
-                    .ok_or("arguments must be an object")?
-                    .clone();
-                let path = self.permissions.root.join(".mcp.json");
-                let config =
-                    tokio::task::spawn_blocking(move || crate::mcp::load_mcp_config(&path))
-                        .await
-                        .map_err(|_| "cannot load MCP configuration")?
-                        .map_err(|_| "invalid MCP configuration")?;
-                let configured = match config.servers.get(&server) {
-                    Some(configured) => configured,
-                    None => {
-                        self.mcp_stdio.remove(&server);
-                        return Err("unknown MCP server".into());
-                    }
-                };
-                if !matches!(configured, crate::mcp::McpServerConfig::Stdio { .. }) {
-                    self.mcp_stdio.remove(&server);
-                }
-                return match configured {
-                    crate::mcp::McpServerConfig::Stdio { command, args, env } => {
-                        if self
-                            .mcp_stdio
-                            .get(&server)
-                            .is_some_and(|(old, _)| old != configured)
-                        {
-                            self.mcp_stdio.remove(&server);
-                        }
-                        if !self.mcp_stdio.contains_key(&server) {
-                            let session = crate::mcp::StdioMcpSession::connect(
-                                command,
-                                args,
-                                env,
-                                Duration::from_secs(30),
-                            )
-                            .await
-                            .map_err(|_| "MCP server initialization failed")?;
-                            self.mcp_stdio
-                                .insert(server.clone(), (configured.clone(), session));
-                        }
-                        // Remove the connection while the request is in flight: if
-                        // the caller cancels, dropping the future kills the process
-                        // instead of reusing a stream with an outstanding response.
-                        let (configuration, mut session) = self
-                            .mcp_stdio
-                            .remove(&server)
-                            .ok_or("MCP session unavailable")?;
-                        let result = session.call_tool(&tool, arguments).await;
-                        if result.is_ok() {
-                            self.mcp_stdio.insert(server, (configuration, session));
-                        }
-                        result.map_err(|_| "MCP tool request failed".into())
-                    }
-                    crate::mcp::McpServerConfig::Http { url, headers } => {
-                        crate::mcp::HttpMcpClient::new(
-                            url,
-                            headers.clone(),
-                            Duration::from_secs(30),
-                        )?
-                        .call_tool(&tool, arguments)
-                        .await
-                        .map_err(|_| "MCP tool request failed".into())
-                    }
-                };
+                let call = self.prepare_mcp_call(input).await?;
+                return self.run_mcp_call(call, false).await;
             }
             "WebFetch" => {
                 let url = required(input, "url")?;
@@ -383,11 +449,10 @@ impl Tools {
             }
             "Skill" => {
                 let name = required(input, "name")?.to_owned();
-                let home = std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .ok_or("HOME is required")?;
-                let root = self.permissions.root.clone();
-                if self.permissions.decide("Skill", &name, false) != Decision::Allow {
+                let home = crate::platform::home_dir().ok_or("home directory is required")?;
+                let permissions = self.permissions.clone();
+                let root = permissions.root.clone();
+                if permissions.decide("Skill", &name, false) != Decision::Allow {
                     return Err("skill permission denied or requires approval".into());
                 }
                 return tokio::task::spawn_blocking(move || {
@@ -397,6 +462,10 @@ impl Tools {
                         .iter()
                         .find(|skill| skill.name == name)
                         .ok_or("unknown skill")?;
+                    let resolved = permissions.existing(&skill.path)?;
+                    if !permissions.can_read_resolved(&resolved) {
+                        return Err("permission denied for resolved skill path".into());
+                    }
                     crate::extensibility::load_skill_body(skill).map_err(|e| e.to_string())
                 })
                 .await
@@ -488,30 +557,27 @@ impl Tools {
                     .allow
                     .push(crate::perm::Rule::parse(&format!("{name}(**)"))?);
             }
-            let mut state = self.read_state.clone();
+            let state = self.read_state.clone();
             let name = name.to_owned();
             let input = input.clone();
-            let (result, state) = tokio::task::spawn_blocking(move || {
-                let result = editing::execute(&permissions, &mut state, &name, &input);
-                (result, state)
+            let changes = tokio::task::spawn_blocking(move || {
+                editing::execute_changes(&permissions, &state, &name, &input)
             })
             .await
-            .map_err(|_| "editing worker failed")?;
-            self.read_state = state;
-            return result.map(|changes| {
-                changes
-                    .iter()
-                    .map(|change| {
-                        format!(
-                            "Updated {} ({} -> {} bytes)",
-                            change.path.display(),
-                            change.before.as_ref().map_or(0, Vec::len),
-                            change.after.as_ref().map_or(0, Vec::len)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            });
+            .map_err(|_| "editing worker failed")??;
+            self.read_state.record_changes(&changes);
+            return Ok(changes
+                .iter()
+                .map(|change| {
+                    format!(
+                        "Updated {} ({} -> {} bytes)",
+                        change.path.display(),
+                        change.before.as_ref().map_or(0, Vec::len),
+                        change.after.as_ref().map_or(0, Vec::len)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"));
         }
         match self.permissions.decide(name, resource, false) {
             Decision::Allow => {}
@@ -523,15 +589,8 @@ impl Tools {
                 let path = self
                     .permissions
                     .existing(Path::new(required(input, "path")?))?;
-                let relative = self
-                    .permissions
-                    .workspace_for(&path)
-                    .and_then(|root| path.strip_prefix(root).ok())
-                    .unwrap_or(&path);
-                for resource in [path.to_string_lossy(), relative.to_string_lossy()] {
-                    if self.permissions.decide("Read", &resource, false) != Decision::Allow {
-                        return Err("permission denied for resolved read path".into());
-                    }
+                if !self.permissions.can_read_resolved(&path) {
+                    return Err("permission denied for resolved read path".into());
                 }
                 use tokio::io::AsyncReadExt;
                 let file = tokio::fs::File::open(&path)
@@ -559,7 +618,7 @@ impl Tools {
                     .map(|(i, line)| format!("{}\t{line}", i + 1))
                     .collect::<Vec<_>>()
                     .join("\n");
-                self.read_state.insert(path, bytes);
+                self.read_state.insert(path, &bytes);
                 Ok(bound(output))
             }
             "LS" => {
@@ -655,6 +714,7 @@ fn bound_with_notice(mut output: String, already_truncated: bool, notice: &str) 
 }
 
 fn search(root: &Path, name: &str, input: &Value, permissions: &Engine) -> Result<String, String> {
+    const GREP_MAX_FILE: u64 = 4 * 1024 * 1024;
     let pattern = required(input, "pattern")?;
     let search_root = input["path"]
         .as_str()
@@ -683,6 +743,7 @@ fn search(root: &Path, name: &str, input: &Value, permissions: &Engine) -> Resul
         None
     };
     let mut output = Vec::new();
+    let mut skipped_large_files = 0;
     let limit = input["head_limit"].as_u64().unwrap_or(1000).clamp(1, 10000) as usize;
     for entry in ignore::WalkBuilder::new(search_root.as_deref().unwrap_or(root))
         .hidden(false)
@@ -695,12 +756,19 @@ fn search(root: &Path, name: &str, input: &Value, permissions: &Engine) -> Resul
         }
         let path = entry.path();
         let relative = path.strip_prefix(root).unwrap_or(path);
-        if permissions.decide("Read", &relative.to_string_lossy(), false) != Decision::Allow {
+        if !permissions.can_read_resolved(path) {
             continue;
         }
         let match_path = search_root
             .as_deref()
             .and_then(|base| path.strip_prefix(base).ok())
+            .map(|stripped| {
+                if stripped.as_os_str().is_empty() {
+                    path.file_name().map(Path::new).unwrap_or(relative)
+                } else {
+                    stripped
+                }
+            })
             .unwrap_or(relative);
         if glob.as_ref().is_some_and(|g| !g.is_match(match_path)) {
             continue;
@@ -711,15 +779,26 @@ fn search(root: &Path, name: &str, input: &Value, permissions: &Engine) -> Resul
         #[cfg(windows)]
         let display_path = display_path.replace('\\', "/");
         if let Some(regex) = &regex {
-            if entry
+            let too_large = entry
                 .metadata()
                 .map_err(|_| "cannot inspect search file")?
                 .len()
-                > 4 * 1024 * 1024
-            {
+                > GREP_MAX_FILE;
+            let mut bytes = Vec::new();
+            if !too_large {
+                std::fs::File::open(path)
+                    .and_then(|file| file.take(GREP_MAX_FILE + 1).read_to_end(&mut bytes))
+                    .map_err(|_| "cannot read search file")?;
+            }
+            if too_large || bytes.len() as u64 > GREP_MAX_FILE {
+                if search_root.as_deref() == Some(path) {
+                    return Err(
+                        "Grep did not search the requested file: it exceeds the 4 MiB limit".into(),
+                    );
+                }
+                skipped_large_files += 1;
                 continue;
             }
-            let bytes = std::fs::read(path).map_err(|_| "cannot read search file")?;
             if bytes.contains(&0) {
                 continue;
             }
@@ -747,12 +826,17 @@ fn search(root: &Path, name: &str, input: &Value, permissions: &Engine) -> Resul
             break;
         }
     }
-    let notice = if output.len() > limit {
+    let mut notice = if output.len() > limit {
         output.truncate(limit);
         format!("\n[more matches omitted at {limit}; narrow the search]")
     } else {
         String::new()
     };
+    if skipped_large_files > 0 {
+        notice.push_str(&format!(
+            "\n[search incomplete: skipped {skipped_large_files} file(s) exceeding the 4 MiB limit]"
+        ));
+    }
     if name == "Glob" {
         output.sort();
     }

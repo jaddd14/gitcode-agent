@@ -98,25 +98,29 @@ fn legacy(dir: &Path) -> io::Result<Vec<String>> {
                 let Ok(record) = serde_json::from_str::<serde_json::Value>(&line) else {
                     continue;
                 };
-                if record["type"] != "message" || record["message"]["role"] != "user" {
-                    continue;
-                }
-                let Some(blocks) = record["message"]["content"].as_array() else {
-                    continue;
+                let messages = match record["type"].as_str() {
+                    Some("message") => std::slice::from_ref(&record["message"]),
+                    Some("batch") => record["messages"].as_array().map_or(&[][..], Vec::as_slice),
+                    _ => &[],
                 };
-                if blocks.iter().any(|block| block["type"] == "tool_result") {
-                    continue;
-                }
-                for text in blocks.iter().filter_map(|block| {
-                    (block["type"] == "text")
-                        .then(|| block["text"].as_str())
-                        .flatten()
-                }) {
-                    if !text.trim().is_empty() && !text.starts_with("[Background subagent ") {
-                        prompts.push((
-                            record["updated_at_ms"].as_u64().unwrap_or(0),
-                            text.to_owned(),
-                        ));
+                for message in messages.iter().filter(|message| message["role"] == "user") {
+                    let Some(blocks) = message["content"].as_array() else {
+                        continue;
+                    };
+                    if blocks.iter().any(|block| block["type"] == "tool_result") {
+                        continue;
+                    }
+                    for text in blocks.iter().filter_map(|block| {
+                        (block["type"] == "text")
+                            .then(|| block["text"].as_str())
+                            .flatten()
+                    }) {
+                        if !text.trim().is_empty() && !text.starts_with("[Background subagent ") {
+                            prompts.push((
+                                record["updated_at_ms"].as_u64().unwrap_or(0),
+                                text.to_owned(),
+                            ));
+                        }
                     }
                 }
             }

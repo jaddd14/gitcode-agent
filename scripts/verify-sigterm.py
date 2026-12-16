@@ -123,7 +123,7 @@ def main():
             PATH=os.environ["PATH"], HOME=str(home), USERPROFILE=str(home), TMPDIR=root,
             LANG="C.UTF-8", TERM="xterm-256color", NO_COLOR="1", GIT_CONFIG_NOSYSTEM="1",
             GIT_CONFIG_GLOBAL="/dev/null", ANTHROPIC_API_KEY="fixture-only",
-            GITCODE_TMUX_MANAGED="1", GITCODE_TMUX_SOURCE_TERM="xterm-256color", NO_PROXY="127.0.0.1",
+            GITCODE_AUTO_TITLE="0", GITCODE_TMUX_MANAGED="1", GITCODE_TMUX_SOURCE_TERM="xterm-256color", NO_PROXY="127.0.0.1",
         )
         with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as provider:
             threading.Thread(target=provider.serve_forever, daemon=True).start()

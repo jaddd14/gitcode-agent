@@ -149,6 +149,21 @@ class InstallerTests(unittest.TestCase):
         self.env['GITCODE_VERSION'] = '1.2.3'
         self.run_installer()
 
+    def test_archive_missing_with_valid_metadata_falls_back_to_the_same_tag(self):
+        partial = self.web / 'partial'
+        versioned = partial / 'v1.2.3'
+        versioned.mkdir(parents=True)
+        (versioned / 'SHA256SUMS').write_bytes((self.release_dir / 'SHA256SUMS').read_bytes())
+        platform = self.manifest['platforms'][TARGETS[0]]
+        platform['url'] = platform['url'].replace('/v1.2.3/', '/partial/v1.2.3/')
+        (partial / 'latest.json').write_text(json.dumps(self.manifest))
+        (self.web / 'api/latest').write_text('{}')
+        self.env['GITCODE_BASE_URL'] = self.base + '/partial'
+        self.run_installer()
+        self.env['GITCODE_VERSION'] = '1.2.3'
+        self.run_installer()
+        self.assertTrue(self.installed().is_file())
+
     def test_github_versioned_asset_names(self):
         api = self.web / 'api/latest'
         release = json.loads(api.read_text())

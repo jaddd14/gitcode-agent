@@ -466,6 +466,28 @@ const CHAT_SCOPES: [(ChatScope, &str); 3] = [
 ];
 const DEFAULT_CHAT_SCOPE: usize = 2;
 
+/// Reopening a chat is local; confirm only before sending it to a new destination.
+pub(super) async fn confirm_resume_history(
+    renderer: &mut Renderer<io::Stdout>,
+    events: &mut EventStream,
+    target: &str,
+) -> io::Result<bool> {
+    let target = super::plain(target).replace('\n', " ");
+    let answer = pick_option(
+        renderer,
+        events,
+        OptionSheet {
+            title: "Share saved chat with this provider?",
+            detail: &target,
+            note: Some("The original recipient is different or unknown. Continuing sends previous messages and tool results."),
+        },
+        &[(true, "Continue and share this chat"), (false, "Go back without sending")],
+        1,
+    )
+    .await?;
+    Ok(answer.unwrap_or(false))
+}
+
 pub(super) async fn choose_chat_scope(
     renderer: &mut Renderer<io::Stdout>,
     events: &mut EventStream,
@@ -592,7 +614,16 @@ pub async fn add_new(
     let Some(model) = read_model_at(renderer, events, "Step 4 / 5").await? else {
         return Ok(None);
     };
-    let name = unique_provider_name(&base_url, profiles);
+    let home = crate::platform::home_dir()
+        .ok_or_else(|| io::Error::other("home directory is required"))?;
+    let name = unique_provider_name(&base_url, profiles, |key_env| {
+        std::env::var_os(key_env).is_some()
+            || home
+                .join(".gitcode/credentials")
+                .join(key_env)
+                .symlink_metadata()
+                .is_ok()
+    });
     let key_env = auth.key_env(&name);
     let Some(token) =
         read_secret_at(renderer, events, "Access token", &key_env, "Step 5 / 5").await?
@@ -706,7 +737,11 @@ async fn pick_option<T: Copy>(
     }
 }
 
-fn unique_provider_name(url: &str, profiles: &[Provider]) -> String {
+fn unique_provider_name(
+    url: &str,
+    profiles: &[Provider],
+    credential_reserved: impl Fn(&str) -> bool,
+) -> String {
     let base = host_name(url).chars().take(55).collect::<String>();
     let mut offset = 1;
     loop {
@@ -715,9 +750,12 @@ fn unique_provider_name(url: &str, profiles: &[Provider]) -> String {
         } else {
             format!("{base}-{offset}")
         };
-        if profiles.iter().all(|profile| {
-            profile.name != candidate && profile.api_key_env != Auth::ApiKey.key_env(&candidate)
-        }) {
+        let key_env = Auth::ApiKey.key_env(&candidate);
+        if !credential_reserved(&key_env)
+            && profiles
+                .iter()
+                .all(|profile| profile.name != candidate && profile.api_key_env != key_env)
+        {
             return candidate;
         }
         offset += 1;
@@ -868,7 +906,7 @@ mod tests {
     #[test]
     fn multiple_endpoints_on_one_host_get_distinct_local_profiles() {
         let existing = [profile("localhost", "http://localhost:11434/v1")];
-        let name = unique_provider_name("http://localhost:1234/v1", &existing);
+        let name = unique_provider_name("http://localhost:1234/v1", &existing, |_| false);
         assert_ne!(name, existing[0].name);
         assert_ne!(
             Auth::ApiKey.key_env(&name),

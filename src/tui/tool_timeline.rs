@@ -187,6 +187,16 @@ impl Group {
         ))
     }
 
+    pub fn from_local_completion(job: &crate::tools::BackgroundCompletion) -> Self {
+        let mut step = Step::new(BACKGROUND_NAME.into(), json!({"job_id": job.label}));
+        step.finish(
+            format!("$ {}\n{}", job.command, job.output),
+            job.is_error,
+            job.duration_ms,
+        );
+        Self::single(step)
+    }
+
     pub fn first(&self) -> &Step {
         &self.steps[0]
     }
@@ -341,6 +351,13 @@ impl Receipt {
 
     /// Keep a predictable reading order; count only outcomes actually known.
     pub fn summary(&self) -> (Vec<String>, usize) {
+        self.summary_with(std::iter::empty())
+    }
+
+    fn summary_with<'a>(
+        &'a self,
+        additional: impl Iterator<Item = &'a Step>,
+    ) -> (Vec<String>, usize) {
         let mut files = std::collections::BTreeSet::new();
         let mut reads = 0;
         let mut searches = 0;
@@ -352,7 +369,7 @@ impl Receipt {
         let mut failed = 0;
         let mut unfinished = 0;
         let mut other = 0;
-        for step in self.steps() {
+        for step in self.steps().chain(additional) {
             match (step.state, step.name.as_str()) {
                 (State::Failed, _) => failed += 1,
                 (State::Unfinished, _) => unfinished += 1,
@@ -505,6 +522,11 @@ impl Flow {
         self.preview = Default::default();
         self.receipt.groups.extend(self.timeline.flush());
         std::mem::take(&mut self.receipt)
+    }
+
+    pub fn preview_summary(&self) -> (Vec<String>, usize) {
+        self.receipt
+            .summary_with(self.timeline.group.iter().flat_map(|group| &group.steps))
     }
 
     /// A silent tool round is not a transcript boundary. A meaningful accepted

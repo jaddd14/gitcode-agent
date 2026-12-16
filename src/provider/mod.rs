@@ -2,6 +2,7 @@
 
 pub mod anthropic;
 pub mod canonical;
+mod failover;
 pub mod openai_chat;
 pub mod openai_responses;
 pub mod registry;

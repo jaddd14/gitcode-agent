@@ -227,6 +227,32 @@ impl Engine {
         self.ask.iter().any(|rule| rule.matches(tool, resource))
     }
 
+    /// Require both the canonical path and its workspace-relative spelling to be readable.
+    pub(crate) fn can_read_resolved(&self, path: &Path) -> bool {
+        let relative = self
+            .workspace_for(path)
+            .and_then(|root| path.strip_prefix(root).ok())
+            .unwrap_or(path);
+        if ![path, relative]
+            .iter()
+            .all(|path| self.decide("Read", &path.to_string_lossy(), false) == Decision::Allow)
+        {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            // Users normally enter DOS/UNC paths, while canonicalize returns verbatim paths.
+            let absolute = path.to_string_lossy();
+            if let Some(unc) = absolute.strip_prefix(r"\\?\UNC\") {
+                return self.decide("Read", &format!(r"\\{unc}"), false) == Decision::Allow;
+            }
+            if let Some(dos) = absolute.strip_prefix(r"\\?\") {
+                return self.decide("Read", dos, false) == Decision::Allow;
+            }
+        }
+        true
+    }
+
     /// Resolve an existing resource, including paths outside the project.
     pub fn existing(&self, path: &Path) -> Result<PathBuf, String> {
         #[cfg(windows)]

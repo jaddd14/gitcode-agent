@@ -51,6 +51,7 @@ impl Row {
 
 pub(super) struct Transcript {
     items: Vec<Item>,
+    local_results: Vec<Item>,
     expanded: BTreeSet<usize>,
     rows: Vec<Row>,
     width: usize,
@@ -61,6 +62,7 @@ impl Transcript {
     pub fn new(messages: &[Message]) -> Self {
         Self {
             items: tool_timeline::items(messages),
+            local_results: Vec::new(),
             expanded: BTreeSet::new(),
             rows: Vec::new(),
             width: 0,
@@ -69,8 +71,41 @@ impl Transcript {
     }
 
     pub fn refresh(&mut self, messages: &[Message]) {
+        let previous_count = self.items.len();
         self.items = tool_timeline::items(messages);
+        self.expanded = self
+            .expanded
+            .iter()
+            .map(|&index| {
+                if index < previous_count {
+                    index
+                } else {
+                    self.items.len() + (index - previous_count)
+                }
+            })
+            .collect();
         self.rows.clear();
+    }
+
+    pub fn set_local_results<'a>(
+        &mut self,
+        results: impl Iterator<Item = &'a crate::tools::BackgroundCompletion>,
+    ) {
+        self.local_results = results
+            .map(|result| {
+                Item::Tools(tool_timeline::Receipt {
+                    groups: vec![tool_timeline::Group::from_local_completion(result)],
+                })
+            })
+            .collect();
+        self.rows.clear();
+    }
+
+    fn item(&self, index: usize) -> Option<&Item> {
+        index.checked_sub(self.items.len()).map_or_else(
+            || self.items.get(index),
+            |local_index| self.local_results.get(local_index),
+        )
     }
 
     fn layout(&mut self, width: usize) {
@@ -81,7 +116,7 @@ impl Transcript {
         self.width = width;
         let ascii = Glyphs::detect().ascii;
         let mut rows = Vec::new();
-        for (index, item) in self.items.iter().enumerate() {
+        for (index, item) in self.items.iter().chain(&self.local_results).enumerate() {
             match item {
                 Item::Text { role, text } => {
                     let speaker = if *role == Role::User {
@@ -201,7 +236,7 @@ impl Transcript {
                     );
                     let label = row
                         .group
-                        .and_then(|group| self.items.get(group))
+                        .and_then(|group| self.item(group))
                         .and_then(|item| {
                             if let Item::Tools(receipt) = item {
                                 Some(tool_card::receipt_label(

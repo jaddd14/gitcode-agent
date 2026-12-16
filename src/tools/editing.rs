@@ -7,16 +7,114 @@
 use crate::perm::{Decision, Engine};
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File, OpenOptions, Permissions},
     io::Write,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
-/// Bytes most recently observed by Read, indexed by canonical absolute path.
-pub type ReadState = BTreeMap<PathBuf, Vec<u8>>;
+const MAX_READ_ENTRIES: usize = 1024;
+
+/// Recent content fingerprints observed by Read, indexed by canonical path.
+/// Clones are cheap, so an editing worker can keep a read-only snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadState(Arc<ReadCache>);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ReadCache {
+    entries: BTreeMap<PathBuf, [u8; 32]>,
+    order: VecDeque<PathBuf>,
+}
+
+impl ReadState {
+    /// Create an empty read record.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record the fingerprint of a newly read or edited file.
+    pub fn insert(&mut self, path: PathBuf, bytes: impl AsRef<[u8]>) {
+        self.insert_digest(path, Sha256::digest(bytes.as_ref()).into());
+    }
+
+    /// Discard remembered file state, for example when starting a new chat.
+    pub fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Whether these exact contents were most recently observed for this path.
+    pub fn matches(&self, path: &Path, bytes: &[u8]) -> bool {
+        self.0
+            .entries
+            .get(path)
+            .is_some_and(|digest| *digest == <[u8; 32]>::from(Sha256::digest(bytes)))
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.0.entries.contains_key(path)
+    }
+
+    fn remove(&mut self, path: &Path) {
+        let cache = Arc::make_mut(&mut self.0);
+        cache.entries.remove(path);
+        cache.order.retain(|entry| entry != path);
+    }
+
+    fn insert_digest(&mut self, path: PathBuf, digest: [u8; 32]) {
+        let cache = Arc::make_mut(&mut self.0);
+        if cache.entries.insert(path.clone(), digest).is_some() {
+            cache.order.retain(|entry| entry != &path);
+        }
+        cache.order.push_back(path);
+        if cache.order.len() > MAX_READ_ENTRIES {
+            if let Some(evicted) = cache.order.pop_front() {
+                cache.entries.remove(&evicted);
+            }
+        }
+    }
+
+    pub(crate) fn extend(&mut self, other: Self) {
+        for path in &other.0.order {
+            if let Some(digest) = other.0.entries.get(path) {
+                self.insert_digest(path.clone(), *digest);
+            }
+        }
+    }
+
+    pub(super) fn record_changes(&mut self, changes: &[Change]) {
+        for change in changes {
+            if let Some(bytes) = &change.after {
+                self.insert(change.path.clone(), bytes);
+            } else {
+                self.remove(&change.path);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn read_cache_evicts_old_observations_and_keeps_snapshots_independent() {
+    let mut state = ReadState::new();
+    state.insert(PathBuf::from("old"), b"observed");
+    let snapshot = state.clone();
+    assert!(Arc::ptr_eq(&state.0, &snapshot.0));
+    for index in 0..MAX_READ_ENTRIES {
+        state.insert(PathBuf::from(format!("file-{index}")), b"line");
+    }
+    assert_eq!(state.0.entries.len(), MAX_READ_ENTRIES);
+    assert!(!state.matches(Path::new("old"), b"observed"));
+    assert!(snapshot.matches(Path::new("old"), b"observed"));
+    assert!(state.matches(Path::new("file-0"), b"line"));
+    state.clear();
+    assert!(!state.matches(Path::new("file-0"), b"line"));
+}
 
 /// One committed change, suitable for diff rendering and per-turn tracking.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +150,17 @@ pub struct Replacement {
 pub fn execute(
     permissions: &Engine,
     read_state: &mut ReadState,
+    name: &str,
+    input: &Value,
+) -> Result<Vec<Change>, String> {
+    let changes = execute_changes(permissions, read_state, name, input)?;
+    read_state.record_changes(&changes);
+    Ok(changes)
+}
+
+pub(super) fn execute_changes(
+    permissions: &Engine,
+    read_state: &ReadState,
     name: &str,
     input: &Value,
 ) -> Result<Vec<Change>, String> {
@@ -115,7 +224,7 @@ pub fn execute(
         }
         _ => return Err("unknown editing tool".into()),
     }
-    commit(&plan, read_state)?;
+    commit(&plan)?;
     Ok(plan.changes)
 }
 
@@ -206,14 +315,16 @@ fn observed(path: &Path, state: &ReadState) -> Result<Option<Vec<u8>>, String> {
                 return Err("file exceeds 16 MiB editing limit".into());
             }
             let bytes = fs::read(path).map_err(|e| format!("cannot read target: {e}"))?;
-            let saved = state.get(path).ok_or("Read the file before modifying it")?;
-            if saved != &bytes {
+            if !state.contains(path) {
+                return Err("Read the file before modifying it".into());
+            }
+            if !state.matches(path, &bytes) {
                 return Err("file changed externally; Read it again before editing".into());
             }
             Ok(Some(bytes))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if state.contains_key(path) {
+            if state.contains(path) {
                 Err("file was deleted externally; refresh Read state".into())
             } else {
                 Ok(None)
@@ -243,7 +354,17 @@ fn replace(content: &str, edit: &Replacement) -> Result<String, String> {
     if edit.old_string.is_empty() {
         return Err("old_string must not be empty; use Write to create content".into());
     }
-    let count = content.match_indices(&edit.old_string).count();
+    // Read exposes line text without CRLF. Normalize only for uniform CRLF
+    // content; exact matching must still distinguish whitespace and mixed EOLs.
+    let old = if content.contains("\r\n")
+        && content.bytes().enumerate().all(|(index, byte)| {
+            byte != b'\n' || (index > 0 && content.as_bytes()[index - 1] == b'\r')
+        }) {
+        std::borrow::Cow::Owned(normalize_newlines(&edit.old_string, content))
+    } else {
+        std::borrow::Cow::Borrowed(edit.old_string.as_str())
+    };
+    let count = content.match_indices(old.as_ref()).count();
     if count == 0 {
         let needle = edit.old_string.lines().next().unwrap_or_default().trim();
         let nearest = content
@@ -269,13 +390,13 @@ fn replace(content: &str, edit: &Replacement) -> Result<String, String> {
         ));
     }
     let replacement = normalize_newlines(&edit.new_string, content);
-    if edit.old_string == replacement {
+    if old == replacement {
         return Err("replacement would not change the file".into());
     }
     Ok(if edit.replace_all {
-        content.replace(&edit.old_string, &replacement)
+        content.replace(old.as_ref(), &replacement)
     } else {
-        content.replacen(&edit.old_string, &replacement, 1)
+        content.replacen(old.as_ref(), &replacement, 1)
     })
 }
 
@@ -462,7 +583,7 @@ fn verify(change: &Change) -> Result<(), String> {
     Ok(())
 }
 
-fn commit(plan: &EditPlan, state: &mut ReadState) -> Result<(), String> {
+fn commit(plan: &EditPlan) -> Result<(), String> {
     let changes = &plan.changes;
     let mut seen = BTreeSet::new();
     for change in changes {
@@ -525,11 +646,6 @@ fn commit(plan: &EditPlan, state: &mut ReadState) -> Result<(), String> {
         }
     }
     for change in changes {
-        if let Some(bytes) = &change.after {
-            state.insert(change.path.clone(), bytes.clone());
-        } else {
-            state.remove(&change.path);
-        }
         if let Some(parent) = change.path.parent() {
             if let Ok(directory) = File::open(parent) {
                 let _ = directory.sync_all();

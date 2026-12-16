@@ -86,6 +86,22 @@ pub enum HeadlessEvent {
         /// Delta text fragment.
         text: String,
     },
+    /// The provider will retry; discard provisional text and thinking for this response.
+    RetryNotice {
+        /// One-based retry number.
+        attempt: u32,
+        /// Number of retries allowed.
+        max_attempts: u32,
+        /// Wait before the next attempt, in milliseconds.
+        delay_ms: u64,
+    },
+    /// Replace the current provisional response with the validated assistant text.
+    ResponseCommitted {
+        /// Complete validated response text, including any aside before tool use.
+        text: String,
+        /// Number of tool calls in this response.
+        tool_calls: usize,
+    },
     /// Incremental reasoning/thinking delta.
     ThinkingDelta {
         /// Reasoning fragment.

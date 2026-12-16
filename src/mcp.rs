@@ -10,7 +10,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 /// Maximum output bytes returned from an MCP tool or resource call before truncation.
 pub const MAX_MCP_OUTPUT_BYTES: usize = 100_000;
@@ -18,8 +18,22 @@ pub const MAX_MCP_OUTPUT_BYTES: usize = 100_000;
 /// Maximum number of descriptors, contents, or messages parsed from a single MCP list response.
 pub const MAX_MCP_LIST_ITEMS: usize = 256;
 
+/// Maximum bytes accepted from an HTTP MCP response or an individual stdio frame.
+const MAX_MCP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MCP_STDIO_FRAMES: usize = 1024;
+const HTTP_LIMIT_ERROR: &str = "MCP HTTP response exceeds byte limit";
+const STDIO_LIMIT_ERROR: &str = "MCP response line too large or incomplete";
+
+pub(crate) fn tool_error(error: String) -> String {
+    if matches!(error.as_str(), HTTP_LIMIT_ERROR | STDIO_LIMIT_ERROR) {
+        error
+    } else {
+        "MCP tool request failed".into()
+    }
+}
+
 /// Transport configuration for a single MCP server.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "transport", rename_all = "lowercase")]
 pub enum McpServerConfig {
     /// Child process speaking newline-delimited JSON-RPC 2.0 over stdin/stdout.
@@ -41,6 +55,46 @@ pub enum McpServerConfig {
         #[serde(default)]
         headers: BTreeMap<String, String>,
     },
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpServerConfig")
+            .field("transport", &self.transport())
+            .finish_non_exhaustive()
+    }
+}
+
+impl McpServerConfig {
+    /// Public transport label; does not display any endpoint details or credentials.
+    #[must_use]
+    pub fn transport(&self) -> &'static str {
+        match self {
+            Self::Stdio { .. } => "stdio",
+            Self::Http { .. } => "http",
+        }
+    }
+
+    /// Safe approval summary. Do not print URL credentials, path/query, headers, args, or env.
+    pub(crate) fn approval_target(&self) -> Result<String, String> {
+        match self {
+            Self::Stdio { command, .. } if !command.trim().is_empty() => Ok(format!(
+                "stdio executable {command:?} (runs local code; arguments and environment hidden)"
+            )),
+            Self::Stdio { .. } => Err("MCP executable is required".into()),
+            Self::Http { url, .. } => {
+                let url = reqwest::Url::parse(url).map_err(|_| "invalid MCP HTTP URL")?;
+                if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+                    return Err("invalid MCP HTTP URL".into());
+                }
+                Ok(format!(
+                    "HTTP origin {} (path, query and headers hidden)",
+                    url.origin().ascii_serialization()
+                ))
+            }
+        }
+    }
 }
 
 /// Persisted `.mcp.json` configuration file structure.
@@ -230,6 +284,34 @@ fn bound_output(mut text: String) -> String {
     text
 }
 
+// Read at most one byte beyond the limit to distinguish EOF from overflow.
+async fn read_stdio_frame(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    limit: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut bytes = Vec::new();
+    let size = reader
+        .take(limit as u64 + 1)
+        .read_until(b'\n', &mut bytes)
+        .await
+        .map_err(|_| "cannot read MCP stdout")?;
+    if size == 0 {
+        return Ok(None);
+    }
+    if size > limit || !bytes.ends_with(b"\n") {
+        return Err(STDIO_LIMIT_ERROR.into());
+    }
+    Ok(Some(bytes))
+}
+
+fn append_response_chunk(output: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), String> {
+    if chunk.len() > limit.saturating_sub(output.len()) {
+        return Err(HTTP_LIMIT_ERROR.into());
+    }
+    output.extend_from_slice(chunk);
+    Ok(())
+}
+
 /// Deserialize the `items_field` array of a `*/list` result into bounded descriptors.
 fn parse_list<T>(result: &Value, items_field: &str, what: &str) -> Result<Vec<T>, String>
 where
@@ -331,7 +413,7 @@ impl StdioMcpClient {
             let mut child = cmd.spawn().map_err(|_| "cannot spawn stdio MCP server")?;
             let mut stdin = child.stdin.take().ok_or("missing MCP stdin")?;
             let stdout = child.stdout.take().ok_or("missing MCP stdout")?;
-            let mut reader = BufReader::new(stdout).lines();
+            let mut reader = BufReader::new(stdout);
 
             let init_req = json!({
                 "jsonrpc": "2.0",
@@ -360,17 +442,15 @@ impl StdioMcpClient {
                 .map_err(|_| "cannot write to MCP server")?;
             stdin.flush().await.map_err(|_| "cannot flush MCP stdin")?;
 
-            while let Some(line) = reader
-                .next_line()
-                .await
-                .map_err(|_| "cannot read MCP stdout")?
-            {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
+            for _ in 0..MAX_MCP_STDIO_FRAMES {
+                let bytes = read_stdio_frame(&mut reader, MAX_MCP_RESPONSE_BYTES)
+                    .await?
+                    .ok_or("MCP server closed stream before responding")?;
+                if bytes.iter().all(u8::is_ascii_whitespace) {
                     continue;
                 }
                 let parsed: Value =
-                    serde_json::from_str(trimmed).map_err(|_| "invalid MCP JSON-RPC line")?;
+                    serde_json::from_slice(&bytes).map_err(|_| "invalid MCP JSON-RPC line")?;
                 if parsed["id"].as_i64() == Some(2) {
                     if let Some(err) = parsed.get("error") {
                         return Err(format!("MCP error: {err}"));
@@ -378,7 +458,7 @@ impl StdioMcpClient {
                     return Ok(parsed["result"].clone());
                 }
             }
-            Err("MCP server closed stream before responding".into())
+            Err("MCP server sent too many unrelated responses".into())
         };
         tokio::time::timeout(self.timeout, work)
             .await
@@ -523,20 +603,10 @@ impl StdioMcpSession {
     }
 
     async fn receive(&mut self, id: u64) -> Result<Value, String> {
-        const MAX_LINE: u64 = 2 * 1024 * 1024;
-        for _ in 0..1024 {
-            let mut bytes = Vec::new();
-            let size = (&mut self.stdout)
-                .take(MAX_LINE + 1)
-                .read_until(b'\n', &mut bytes)
-                .await
-                .map_err(|_| "cannot read MCP stdout")?;
-            if size == 0 {
-                return Err("MCP server closed stream before responding".into());
-            }
-            if size as u64 > MAX_LINE || !bytes.ends_with(b"\n") {
-                return Err("MCP response line too large or incomplete".into());
-            }
+        for _ in 0..MAX_MCP_STDIO_FRAMES {
+            let bytes = read_stdio_frame(&mut self.stdout, MAX_MCP_RESPONSE_BYTES)
+                .await?
+                .ok_or("MCP server closed stream before responding")?;
             if bytes.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
@@ -649,7 +719,7 @@ impl HttpMcpClient {
         for (k, v) in &self.headers {
             req = req.header(k, v);
         }
-        let resp = req.send().await.map_err(|_| "MCP HTTP request failed")?;
+        let mut resp = req.send().await.map_err(|_| "MCP HTTP request failed")?;
         if !resp.status().is_success() {
             return Err(format!("MCP HTTP status {}", resp.status().as_u16()));
         }
@@ -659,10 +729,21 @@ impl HttpMcpClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_owned();
-        let text = resp
-            .text()
+        if resp
+            .content_length()
+            .is_some_and(|length| length > MAX_MCP_RESPONSE_BYTES as u64)
+        {
+            return Err(HTTP_LIMIT_ERROR.into());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|_| "cannot read MCP HTTP response")?;
+            .map_err(|_| "cannot read MCP HTTP response")?
+        {
+            append_response_chunk(&mut bytes, &chunk, MAX_MCP_RESPONSE_BYTES)?;
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| "MCP HTTP response must be UTF-8")?;
         let payload = if content_type.contains("text/event-stream") {
             text.lines()
                 .filter_map(|line| line.strip_prefix("data:"))
@@ -763,4 +844,87 @@ pub fn render_mcp_status(servers: &[McpServerStatus]) -> Vec<String> {
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod defensive_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stdio_frames_are_bounded_and_keep_the_next_frame() {
+        let mut reader = BufReader::new(&b"abc\nd\n"[..]);
+        assert_eq!(
+            read_stdio_frame(&mut reader, 4).await.unwrap().as_deref(),
+            Some(&b"abc\n"[..])
+        );
+        assert_eq!(
+            read_stdio_frame(&mut reader, 4).await.unwrap().as_deref(),
+            Some(&b"d\n"[..])
+        );
+        assert!(read_stdio_frame(&mut reader, 4).await.unwrap().is_none());
+
+        let mut incomplete = BufReader::new(&b"abc"[..]);
+        assert!(read_stdio_frame(&mut incomplete, 4).await.is_err());
+        let mut over_limit = BufReader::new(&b"abcd\n"[..]);
+        assert!(read_stdio_frame(&mut over_limit, 4).await.is_err());
+    }
+
+    #[test]
+    fn response_accumulation_rejects_a_chunk_before_appending() {
+        let mut bytes = Vec::new();
+        append_response_chunk(&mut bytes, b"ab", 4).unwrap();
+        append_response_chunk(&mut bytes, b"cd", 4).unwrap();
+        assert!(append_response_chunk(&mut bytes, b"e", 4).is_err());
+        assert_eq!(bytes, b"abcd");
+    }
+
+    #[test]
+    fn approval_details_do_not_include_http_credentials() {
+        let config = McpServerConfig::Http {
+            url: "https://demo:fixture@example.invalid:8443/private-path?auth=fixture".into(),
+            headers: BTreeMap::from([("Authorization".into(), "fixture".into())]),
+        };
+        let details = config.approval_target().unwrap();
+        assert!(details.contains("https://example.invalid:8443"));
+        assert!(!details.contains("fixture"));
+        assert!(!details.contains("private-path"));
+    }
+    #[tokio::test]
+    async fn a_changed_mcp_configuration_invalidates_prepared_approval() {
+        use crate::{
+            perm::{Engine, Mode},
+            tools::Tools,
+        };
+
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join(".mcp.json");
+        let config = |url: &str| McpServerConfig::Http {
+            url: url.into(),
+            headers: BTreeMap::new(),
+        };
+        add_mcp_server(
+            &path,
+            "fixture",
+            config("https://first.example.invalid/mcp"),
+        )
+        .unwrap();
+        let mut tools = Tools::new(Engine::new(workspace.path(), Mode::Default).unwrap());
+        let input = json!({"server": "fixture", "tool": "status", "arguments": {}});
+        let prepared = tools.prepare_mcp_call(&input).await.unwrap();
+        assert!(prepared
+            .approval_target()
+            .unwrap()
+            .contains("first.example.invalid"));
+        add_mcp_server(
+            &path,
+            "fixture",
+            config("https://second.example.invalid/mcp"),
+        )
+        .unwrap();
+        assert_eq!(
+            tools.execute_approved_mcp_call(prepared).await.unwrap_err(),
+            "MCP configuration changed; request approval again",
+        );
+    }
 }

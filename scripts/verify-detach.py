@@ -95,7 +95,7 @@ def main():
         os.environ.pop("TMUX", None)
         env = dict(os.environ)
         env.update(TERM="xterm-256color", ANTHROPIC_API_KEY="fixture-key-only",
-                   GITCODE_BASE_URL="http://127.0.0.1:9")
+                   GITCODE_AUTO_TITLE="0", GITCODE_BASE_URL="http://127.0.0.1:9")
         version = subprocess.check_output([BINARY, "--version"], env=env, text=True).split()[1]
         for key in ("TMUX", "TMUX_PANE", "GITCODE_TMUX_MANAGED", "GITCODE_LAUNCH_ENV",
                     "GITCODE_ASCII", "NO_COLOR", "COLORTERM"):

@@ -2,11 +2,12 @@
 
 use crate::error::{io, Result};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt,
     fs::OpenOptions,
     io::{Read, Write},
     path::Path,
+    sync::Arc,
 };
 
 /// Where the active credential came from (or why none is available).
@@ -88,7 +89,7 @@ pub fn resolve_with_source(
                 let secret = read(&path)?;
                 if secret.expose().is_empty() {
                     Ok((None, Source::Missing))
-                } else if valid_header(secret.expose()) {
+                } else if secret.values().all(valid_header) {
                     Ok((Some(secret), Source::Saved))
                 } else {
                     Err(malformed_key(home))
@@ -212,7 +213,7 @@ pub fn store(home: &Path, key_env: &str, secret: &Secret) -> Result<()> {
             std::io::ErrorKind::NotFound.into(),
         )
     })?;
-    if !valid_header(secret.expose()) {
+    if !secret.values().all(valid_header) {
         return Err(malformed_key(home));
     }
     create(&path, secret)
@@ -236,19 +237,51 @@ pub fn remove_saved(home: &Path, key_env: &str) -> Result<bool> {
     }
 }
 
-/// Sensitive bytes that never appear through Debug or Display.
-#[derive(Clone)]
-pub struct Secret(String);
+/// A provider's credential(s), shared by clones and never printed in diagnostics.
+#[derive(Clone, Eq, PartialEq)]
+pub struct Secret(Arc<[String]>);
 
 impl Secret {
-    /// Wrap a credential obtained from a trusted source.
+    /// Wrap one literal credential. Environment values and masked input are
+    /// never split; only a private credential file can opt in to failover.
     pub fn new(value: String) -> Self {
-        Self(value)
+        Self(Arc::new([value]))
     }
 
-    /// Expose only at the authentication boundary.
+    pub(crate) fn from_file(mut text: String) -> Self {
+        // Preserve the single-key reader's handling of trailing whitespace.
+        text.truncate(text.trim_end().len());
+        if !text.contains('\n') {
+            return Self::new(text);
+        }
+        let mut seen = HashSet::new();
+        let keys = text
+            .lines()
+            .filter(|line| !line.trim().is_empty() && seen.insert(*line))
+            .map(str::to_owned)
+            .collect();
+        Self(keys)
+    }
+
+    /// The primary credential, for single-key authentication.
     pub fn expose(&self) -> &str {
-        &self.0
+        self.0.first().map_or("", String::as_str)
+    }
+
+    /// Primary first, then distinct alternatives from the same file.
+    pub(crate) fn values(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
+    /// Mask every candidate in a preview, not just the current key.
+    pub(crate) fn redact(&self, text: &str, replacement: &str) -> String {
+        if let [value] = &*self.0 {
+            if !value.is_empty() {
+                return text.replace(value, replacement);
+            }
+            return text.to_owned();
+        }
+        redact_values(text, self.values(), replacement)
     }
 }
 
@@ -292,9 +325,15 @@ pub fn create(path: &Path, secret: &Secret) -> Result<()> {
             ));
         }
     }
-    let saved = file
-        .write_all(secret.expose().as_bytes())
-        .and_then(|()| file.sync_all());
+    let saved = (|| {
+        for (index, value) in secret.values().enumerate() {
+            if index != 0 {
+                file.write_all(b"\n")?;
+            }
+            file.write_all(value.as_bytes())?;
+        }
+        file.sync_all()
+    })();
     if let Err(error) = saved {
         drop(file);
         let _ = std::fs::remove_file(path);
@@ -352,21 +391,28 @@ pub fn read(path: &Path) -> Result<Secret> {
     let mut text = String::new();
     file.read_to_string(&mut text)
         .map_err(|e| io("read credential", path, e))?;
-    Ok(Secret::new(text.trim_end().to_owned()))
+    Ok(Secret::from_file(text))
+}
+
+fn redact_values<'a>(
+    text: &str,
+    values: impl Iterator<Item = &'a str>,
+    replacement: &str,
+) -> String {
+    let mut values: Vec<_> = values.filter(|value| !value.is_empty()).collect();
+    values.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut output = text.to_owned();
+    for value in values {
+        if output.contains(value) {
+            output = output.replace(value, replacement);
+        }
+    }
+    output
 }
 
 /// Remove known credentials from output before it reaches persistent storage.
 pub fn redact(text: &str, secrets: &[Secret]) -> String {
-    let mut output = text.to_owned();
-    let mut values: Vec<_> = secrets
-        .iter()
-        .map(Secret::expose)
-        .filter(|s| !s.is_empty())
-        .collect();
-    values.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    for value in values {
-        output = output.replace(value, "[REDACTED]");
-    }
+    let mut output = redact_values(text, secrets.iter().flat_map(Secret::values), "[REDACTED]");
     // These common forms supplement, but cannot replace, registering exact
     // provider credentials: arbitrary secrets do not have a universal syntax.
     static FIELDS: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
@@ -444,6 +490,100 @@ mod tests {
             resolve_with_source(home.path(), "", &env).unwrap().1,
             Source::Keyless
         );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn provider_files_keep_distinct_keys_in_order_and_round_trip() {
+        let home = tempfile::tempdir().unwrap();
+        let name = "FIXTURE_MULTI";
+        let path = home.path().join(".gitcode/credentials").join(name);
+        let tokens: Vec<_> = (0..10).map(|i| format!("test-pool-item-{i}")).collect();
+        let joined = tokens.join("\r\n");
+        let text = format!("\r\n{}\n\n{joined}\r\n \r\n", tokens[0]);
+        store(home.path(), name, &Secret::new("temporary".into())).unwrap();
+        std::fs::write(&path, &text).unwrap();
+        let empty = BTreeMap::new();
+        let (secret, source) = resolve_with_source(home.path(), name, &empty).unwrap();
+        let secret = secret.unwrap();
+        assert_eq!(source, Source::Saved);
+        assert!(secret.values().eq(tokens.iter().map(String::as_str)));
+        assert_eq!(secret.expose(), tokens[0]);
+        assert_eq!(format!("{secret:?} {secret}"), "[REDACTED] [REDACTED]");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(resolve(home.path(), "OTHER", &empty).unwrap().is_none());
+        assert_eq!(
+            resolve_with_source(home.path(), "", &empty).unwrap().1,
+            Source::Keyless
+        );
+
+        let env = BTreeMap::from([(name.to_owned(), "env-only".to_owned())]);
+        let (active, source) = resolve_with_source(home.path(), name, &env).unwrap();
+        assert_eq!(source, Source::Environment);
+        assert!(active.unwrap().values().eq(["env-only"]));
+
+        store(home.path(), "CLONE", &secret).unwrap();
+        assert_eq!(resolve(home.path(), "CLONE", &empty).unwrap(), Some(secret));
+        assert!(remove_saved(home.path(), name).unwrap());
+        assert!(!path.exists());
+        assert!(resolve(home.path(), "CLONE", &empty).unwrap().is_some());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn invalid_fallback_fails_closed_and_environment_is_always_a_scalar() {
+        let home = tempfile::tempdir().unwrap();
+        let name = "BAD_FIXTURE";
+        let path = home.path().join(".gitcode/credentials").join(name);
+        let empty = BTreeMap::new();
+        store(home.path(), name, &Secret::new("temporary".into())).unwrap();
+        for bad in ["primary\ninvalid\0fallback", "primary\ninvalid\rfallback"] {
+            std::fs::write(&path, bad).unwrap();
+            let err = resolve(home.path(), name, &empty).unwrap_err();
+            for value in ["primary", "fallback"] {
+                assert!(!format!("{err:?} {err}").contains(value));
+            }
+        }
+        std::fs::write(&path, " \n\t\r\n").unwrap();
+        assert_eq!(
+            resolve_with_source(home.path(), name, &empty).unwrap().1,
+            Source::Missing
+        );
+        let env = BTreeMap::from([(name.to_owned(), "one\ntwo".to_owned())]);
+        assert!(resolve(home.path(), name, &env).is_err());
+        assert!(store(home.path(), "UNSPLIT", &Secret::new("one\ntwo".into())).is_err());
+    }
+
+    #[test]
+    fn all_keys_are_redacted_even_when_one_is_a_prefix_of_another() {
+        let secret = Secret::from_file("primary\nprimary-tail\nbackup".into());
+        let input = "backup primary-tail primary";
+        assert_eq!(
+            secret.redact(input, "<hidden>"),
+            "<hidden> <hidden> <hidden>"
+        );
+        assert_eq!(redact(input, &[secret]), "[REDACTED] [REDACTED] [REDACTED]");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn saving_or_switching_profiles_does_not_replace_a_key_file() {
+        use crate::config::{save_provider, save_provider_with_credential, Provider};
+        let home = tempfile::tempdir().unwrap();
+        let mut profile = Provider {
+            name: "multi".into(),
+            api_key_env: "PICKER_FIXTURE".into(),
+            ..Provider::default()
+        };
+        let pool = Secret::from_file("first-candidate\nsecond-candidate".into());
+        save_provider_with_credential(home.path(), profile.clone(), Some(&pool)).unwrap();
+        save_provider(home.path(), Provider::default()).unwrap();
+        profile.model = Some("selected".into());
+        save_provider(home.path(), profile.clone()).unwrap();
+        let config = std::fs::read_to_string(home.path().join(".gitcode/config.toml")).unwrap();
+        assert!(pool.values().all(|value| !config.contains(value)));
+        let saved = resolve(home.path(), &profile.api_key_env, &BTreeMap::new()).unwrap();
+        assert_eq!(saved, Some(pool));
     }
 
     #[test]

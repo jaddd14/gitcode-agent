@@ -9,6 +9,7 @@ use crate::{
         transport::Client,
     },
     tools::Tools,
+    usage::RequestUsage,
 };
 use futures_util::{stream, StreamExt};
 use std::{
@@ -73,10 +74,10 @@ pub struct Outcome {
     pub messages: Vec<Message>,
     /// Usage summed across requests in this turn.
     pub usage: Usage,
-    /// Number of provider requests.
+    /// Number of recorded logical provider requests, not HTTP attempts.
     pub requests: u32,
-    /// Validated per-request usage and elapsed milliseconds, including retries.
-    pub request_usage: Vec<(Usage, u64)>,
+    /// Per-request usage and elapsed milliseconds, attributed to the actual model and worker.
+    pub request_usage: Vec<RequestUsage>,
 }
 
 /// Ordered input waiting for the current turn or a later slash command.
@@ -322,6 +323,15 @@ impl TurnCheckpoint {
         state.messages[..state.stable_len].to_vec()
     }
 
+    /// Return only records after an already journaled stable prefix.
+    pub fn stable_tail(&self, persisted: usize) -> Option<Vec<Message>> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .messages
+            .get(persisted..state.stable_len)
+            .map(<[Message]>::to_vec)
+    }
+
     /// Recover completed steps and any visible partial response after cancellation.
     pub fn interrupted(&self, partial: &str) -> Vec<Message> {
         self.recover(
@@ -331,7 +341,7 @@ impl TurnCheckpoint {
     }
 
     /// Record a graceful process shutdown without claiming active tools were undone.
-    pub(crate) fn terminated(&self, partial: &str) -> Vec<Message> {
+    pub fn terminated(&self, partial: &str) -> Vec<Message> {
         self.recover(
             partial,
             "[GitCode was asked to shut down. Completed actions were not undone. Check any interrupted operation before retrying.]",
@@ -404,7 +414,7 @@ pub struct Agent {
     pub model: String,
     /// Operator instruction, overridable at the executable edge.
     pub system: String,
-    /// Maximum provider requests per user turn; zero means unlimited.
+    /// Maximum main model/tool iterations per user turn; zero means unlimited.
     pub max_turns: u32,
     /// Maximum generated tokens per request.
     pub max_tokens: u32,
@@ -629,7 +639,7 @@ impl Agent {
                     usage.cache_write_tokens += used.cache_write_tokens;
                     usage.reasoning_tokens += used.reasoning_tokens;
                     usage.estimated |= used.estimated;
-                    request_usage.push((used, elapsed));
+                    request_usage.push(RequestUsage::new(&self.model, "main", used, elapsed));
                 }
                 let started = std::time::Instant::now();
                 let response = if let Some(queue) = queue {
@@ -659,7 +669,12 @@ impl Agent {
                         usage.cache_write_tokens += used.cache_write_tokens;
                         usage.reasoning_tokens += used.reasoning_tokens;
                         usage.estimated |= used.estimated;
-                        request_usage.push((used.clone(), elapsed));
+                        request_usage.push(RequestUsage::new(
+                            &self.model,
+                            "main",
+                            used.clone(),
+                            elapsed,
+                        ));
                         let text = if visible_text.trim().is_empty() {
                             String::new()
                         } else {
@@ -745,7 +760,12 @@ impl Agent {
                     })
                     .await;
             }
-            request_usage.push((turn_usage.clone(), elapsed_ms));
+            request_usage.push(RequestUsage::new(
+                &self.model,
+                "main",
+                turn_usage.clone(),
+                elapsed_ms,
+            ));
             usage.input_tokens += turn_usage.input_tokens;
             usage.output_tokens += turn_usage.output_tokens;
             usage.cache_read_tokens += turn_usage.cache_read_tokens;
@@ -802,7 +822,44 @@ impl Agent {
                     messages.push(Message::text(Role::User, CONTINUE_PROMPT));
                     continue;
                 }
-                let text = std::mem::take(&mut continued);
+                let mut text = std::mem::take(&mut continued);
+                if !children.is_empty() {
+                    // We cannot request another continuation, but delegated work
+                    // was already accepted. Wait for its reports without spending
+                    // another main iteration or silently cancelling the workers.
+                    let report_start = messages.len();
+                    while let Some(child) = children.join_next().await {
+                        record_background_child(
+                            child,
+                            &mut messages,
+                            &mut usage,
+                            &mut request_usage,
+                        );
+                        if let Some(checkpoint) = checkpoint {
+                            checkpoint.update(messages.clone(), false);
+                        }
+                    }
+                    let mut reports = String::from(
+                        "\n\n[Response stopped at the model output limit; subagent reports follow.]",
+                    );
+                    for message in &messages[report_start..] {
+                        for item in &message.content {
+                            if let Content::Text { text } = item {
+                                reports.push_str("\n\n");
+                                reports.push_str(text);
+                            }
+                        }
+                    }
+                    text.push_str(&reports);
+                    if let Some(progress) = progress {
+                        let _ = progress
+                            .send(Event::ResponseCommitted {
+                                text: reports,
+                                tool_calls: 0,
+                            })
+                            .await;
+                    }
+                }
                 let stop_context = lifecycle_hook(
                     &turn_hooks,
                     crate::extensibility::HookEvent::Stop,
@@ -1200,15 +1257,16 @@ impl Agent {
                     )) = pending.next().await
                     {
                         let (output, is_error) = match outcome {
-                            Ok(child) => {
+                            Ok(mut child) => {
                                 usage.input_tokens += child.usage.input_tokens;
                                 usage.output_tokens += child.usage.output_tokens;
                                 usage.cache_read_tokens += child.usage.cache_read_tokens;
                                 usage.cache_write_tokens += child.usage.cache_write_tokens;
                                 usage.reasoning_tokens += child.usage.reasoning_tokens;
                                 usage.estimated |= child.usage.estimated;
-                                request_usage.extend(child.request_usage);
-                                (child.text, false)
+                                request_usage.append(&mut child.request_usage);
+                                let is_error = child.error.is_some();
+                                (child.into_report(), is_error)
                             }
                             Err(error) => (error, true),
                         };
@@ -1385,6 +1443,49 @@ impl Agent {
                     } else {
                         self.tools.execute(name, input).await
                     }
+                } else if name == "McpCall" {
+                    let result = self.tools.execute(name, input).await;
+                    if result.as_ref().err().map(String::as_str)
+                        == Some("permission requires explicit approval")
+                    {
+                        if let Some(approvals) = approvals {
+                            match self.tools.prepare_mcp_call(input).await {
+                                Ok(call) => match call.approval_target() {
+                                    Ok(target) => {
+                                        let (reply, response) = oneshot::channel();
+                                        let command = format!(
+                                            "McpCall: {target}\n{}",
+                                            serde_json::to_string_pretty(input).unwrap_or_default()
+                                        );
+                                        let approved = approvals
+                                            .send(ShellApprovalRequest {
+                                                command,
+                                                prefix: None,
+                                                reply,
+                                            })
+                                            .await
+                                            .is_ok()
+                                            && matches!(
+                                                response.await,
+                                                Ok(ShellApproval::Once | ShellApproval::Similar)
+                                            );
+                                        if approved {
+                                            self.tools.execute_approved_mcp_call(call).await
+                                        } else {
+                                            Err("permission denied or requires explicit approval"
+                                                .into())
+                                        }
+                                    }
+                                    Err(error) => Err(error),
+                                },
+                                Err(error) => Err(error),
+                            }
+                        } else {
+                            result
+                        }
+                    } else {
+                        result
+                    }
                 } else {
                     let result = self.tools.execute(name, input).await;
                     if result.as_ref().err().map(String::as_str)
@@ -1397,7 +1498,6 @@ impl Agent {
                                 | "NotebookEdit"
                                 | "apply_patch"
                                 | "WebFetch"
-                                | "McpCall"
                         )
                     {
                         let decision = if let Some(approvals) = approvals {
@@ -1620,28 +1720,48 @@ async fn after_tool_hooks(
     output
 }
 
+#[derive(Default)]
 struct ChildOutcome {
     text: String,
     usage: Usage,
-    request_usage: Vec<(Usage, u64)>,
+    request_usage: Vec<RequestUsage>,
+    error: Option<String>,
+}
+
+impl ChildOutcome {
+    fn into_report(self) -> String {
+        match self.error {
+            Some(error) if self.text.trim().is_empty() => error,
+            Some(error) => format!("{error}\n\nPartial report:\n{}", self.text),
+            None => self.text,
+        }
+    }
 }
 
 fn record_background_child(
     result: Result<(String, Result<ChildOutcome, String>), tokio::task::JoinError>,
     messages: &mut Vec<Message>,
     usage: &mut Usage,
-    request_usage: &mut Vec<(Usage, u64)>,
+    request_usage: &mut Vec<RequestUsage>,
 ) {
     let text = match result {
-        Ok((id, Ok(child))) => {
+        Ok((id, Ok(mut child))) => {
             usage.input_tokens += child.usage.input_tokens;
             usage.output_tokens += child.usage.output_tokens;
             usage.cache_read_tokens += child.usage.cache_read_tokens;
             usage.cache_write_tokens += child.usage.cache_write_tokens;
             usage.reasoning_tokens += child.usage.reasoning_tokens;
             usage.estimated |= child.usage.estimated;
-            request_usage.extend(child.request_usage);
-            format!("[Background subagent {id} completed]\n{}", child.text)
+            request_usage.append(&mut child.request_usage);
+            let status = if child.error.is_some() {
+                "failed"
+            } else {
+                "completed"
+            };
+            format!(
+                "[Background subagent {id} {status}]\n{}",
+                child.into_report()
+            )
         }
         Ok((id, Err(error))) => format!("[Background subagent {id} failed] {error}"),
         Err(error) => format!("[Background subagent task failed] {error}"),
@@ -1696,7 +1816,7 @@ async fn run_subagent(
         let _ = sender
             .send(Event::SubagentFinished {
                 id: id.into(),
-                success: outcome.is_ok(),
+                success: outcome.as_ref().is_ok_and(|child| child.error.is_none()),
                 tokens: outcome.as_ref().map_or(0, |o| o.usage.output_tokens),
             })
             .await;
@@ -1751,8 +1871,7 @@ async fn run_subagent_inner(
         .collect::<Vec<_>>();
     let mut tools = Tools::for_subagent(permissions);
     let mut messages = vec![Message::text(Role::User, prompt)];
-    let mut usage = Usage::default();
-    let mut request_usage = Vec::new();
+    let mut outcome = ChildOutcome::default();
     let mut iteration = 0_u32;
     loop {
         iteration = iteration.saturating_add(1);
@@ -1761,7 +1880,7 @@ async fn run_subagent_inner(
                 .send(Event::SubagentUpdated {
                     id: id.into(),
                     tool: None,
-                    tokens: usage.output_tokens,
+                    tokens: outcome.usage.output_tokens,
                 })
                 .await;
         }
@@ -1773,7 +1892,13 @@ async fn run_subagent_inner(
             max_tokens,
         };
         let start = std::time::Instant::now();
-        let events = client.run(&request, None).await?;
+        let events = match client.run(&request, None).await {
+            Ok(events) => events,
+            Err(error) => {
+                outcome.error = Some(error);
+                return Ok(outcome);
+            }
+        };
         let elapsed = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         let mut content = Vec::new();
         let mut text = String::new();
@@ -1798,16 +1923,30 @@ async fn run_subagent_inner(
                 _ => {}
             }
         }
+        outcome.usage.input_tokens += request_usage_value.input_tokens;
+        outcome.usage.output_tokens += request_usage_value.output_tokens;
+        outcome.usage.cache_read_tokens += request_usage_value.cache_read_tokens;
+        outcome.usage.cache_write_tokens += request_usage_value.cache_write_tokens;
+        outcome.usage.reasoning_tokens += request_usage_value.reasoning_tokens;
+        outcome.usage.estimated |= request_usage_value.estimated;
+        outcome.request_usage.push(RequestUsage::new(
+            &model,
+            &profile.name,
+            request_usage_value,
+            elapsed,
+        ));
         if matches!(reason.as_str(), "refusal" | "content_filter") {
-            return Err(format!("Subagent stopped without completion: {reason}"));
+            outcome.error = Some(format!("Subagent stopped without completion: {reason}"));
+            return Ok(outcome);
         }
-        usage.input_tokens += request_usage_value.input_tokens;
-        usage.output_tokens += request_usage_value.output_tokens;
-        usage.cache_read_tokens += request_usage_value.cache_read_tokens;
-        usage.cache_write_tokens += request_usage_value.cache_write_tokens;
-        usage.reasoning_tokens += request_usage_value.reasoning_tokens;
-        usage.estimated |= request_usage_value.estimated;
-        request_usage.push((request_usage_value, elapsed));
+        if matches!(
+            reason.as_str(),
+            "max_tokens" | "length" | "model_context_window_exceeded"
+        ) {
+            outcome.text = text;
+            outcome.error = Some(format!("Subagent response was truncated: {reason}"));
+            return Ok(outcome);
+        }
         if !text.is_empty() {
             content.push(Content::Text { text: text.clone() });
         }
@@ -1839,11 +1978,8 @@ async fn run_subagent_inner(
                 final_text.push_str("\n[Hook context] ");
                 final_text.push_str(&context);
             }
-            return Ok(ChildOutcome {
-                text: final_text,
-                usage,
-                request_usage,
-            });
+            outcome.text = final_text;
+            return Ok(outcome);
         }
         let mut results = Vec::new();
         for (call_id, name, input) in calls {
@@ -1852,7 +1988,7 @@ async fn run_subagent_inner(
                     .send(Event::SubagentUpdated {
                         id: id.into(),
                         tool: Some(name.clone()),
-                        tokens: usage.output_tokens,
+                        tokens: outcome.usage.output_tokens,
                     })
                     .await;
             }
@@ -1893,9 +2029,10 @@ async fn run_subagent_inner(
             content: results,
         });
         if max_turns != 0 && iteration >= max_turns {
-            return Err(format!(
+            outcome.error = Some(format!(
                 "Subagent reached the configured turn limit ({max_turns})"
             ));
+            return Ok(outcome);
         }
     }
 }

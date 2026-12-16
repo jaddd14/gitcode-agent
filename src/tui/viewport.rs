@@ -13,9 +13,11 @@ use unicode_width::UnicodeWidthStr;
 pub(super) struct Viewport {
     history: Vec<String>,
     heading_rows: usize,
+    replay_anchor: Option<usize>,
     tool_block: bool,
     // Completed visual lines of a still-unvalidated provider reply.
     draft: Vec<String>,
+    draft_receipt: bool,
     frame: Option<Frame>,
     prefix: usize,
     offset: usize,
@@ -121,6 +123,11 @@ impl Viewport {
         }
         self.history
             .splice(..self.heading_rows, heading.iter().cloned());
+        if let Some(anchor) = &mut self.replay_anchor {
+            *anchor = anchor
+                .saturating_sub(self.heading_rows)
+                .saturating_add(heading.len());
+        }
         self.heading_rows = heading.len();
     }
 
@@ -132,6 +139,48 @@ impl Viewport {
                     next.split_once(super::header::MARK_END),
                 ) {
                     *row = format!("{mark}{}{copy}", super::header::MARK_END);
+                }
+            }
+        }
+    }
+
+    pub fn start_replay(&mut self) {
+        self.replay_anchor = Some(self.history.len());
+    }
+
+    pub fn near_replay_start(&self) -> bool {
+        let room = self.view_chat_height.max(1);
+        let offset = self.offset.max(self.target_offset);
+        self.replay_anchor.is_some()
+            && offset > 0
+            && offset.saturating_add(room.saturating_mul(2)) >= self.previous_count
+    }
+
+    pub fn prepend_replay(&mut self, mut rows: Vec<String>) {
+        let Some(at) = self.replay_anchor else {
+            return;
+        };
+        if self.history.get(at).is_some_and(String::is_empty)
+            && rows.last().is_some_and(String::is_empty)
+        {
+            rows.pop();
+        }
+        let count = rows.len();
+        self.history.splice(at..at, rows);
+        // Inserting before the current view doesn't add anything beyond its tail.
+        self.previous_count = self.previous_count.saturating_add(count);
+        if self.view_begin >= at {
+            self.view_begin = self.view_begin.saturating_add(count);
+        }
+        if let Some(selection) = self.selection.as_mut().filter(|s| !s.composer) {
+            for point in [
+                &mut selection.anchor,
+                &mut selection.cursor,
+                &mut selection.start,
+                &mut selection.end,
+            ] {
+                if point.0 >= at {
+                    point.0 = point.0.saturating_add(count);
                 }
             }
         }
@@ -176,8 +225,24 @@ impl Viewport {
         }
     }
 
+    pub fn set_draft_receipt(&mut self, row: Option<String>) {
+        match (self.draft_receipt, row) {
+            (true, Some(row)) => self.draft[0] = row,
+            (false, Some(row)) => {
+                self.draft.insert(0, row);
+                self.draft_receipt = true;
+            }
+            (true, None) => {
+                self.draft.remove(0);
+                self.draft_receipt = false;
+            }
+            (false, None) => {}
+        }
+    }
+
     pub fn discard_draft(&mut self) {
         self.draft.clear();
+        self.draft_receipt = false;
         // An older selection in committed history remains anchored. A selection
         // intersecting the replacement tail would otherwise copy stale text.
         if self
@@ -190,6 +255,8 @@ impl Viewport {
     }
 
     pub fn commit_draft(&mut self) {
+        // The accepted receipt is already committed above the response.
+        self.set_draft_receipt(None);
         if self.draft.iter().any(|row| !row.is_empty()) {
             self.tool_block = false;
         }
@@ -737,6 +804,32 @@ mod tests {
     }
 
     #[test]
+    fn draft_receipt_precedes_text_and_is_not_committed_twice() {
+        let mut v = Viewport::default();
+        v.append(&["previous message".into()]);
+        v.set_draft_receipt(Some("Ran 2 commands".into()));
+        v.append_draft(&["draft answer".into()]);
+        assert_eq!(v.draft, ["Ran 2 commands", "draft answer"]);
+        assert_eq!(v.history, ["previous message"]);
+        v.discard_draft();
+        v.set_draft_receipt(Some("Ran 2 commands".into()));
+        v.append_draft(&["accepted answer".into()]);
+        v.append_tool_group(&["Ran 2 commands".into()]);
+        v.commit_draft();
+        assert_eq!(
+            v.history
+                .iter()
+                .filter(|row| row.as_str() == "Ran 2 commands")
+                .count(),
+            1
+        );
+        assert_eq!(
+            v.history.last().map(String::as_str),
+            Some("accepted answer")
+        );
+    }
+
+    #[test]
     fn retry_replaces_only_the_unvalidated_tail() {
         let mut v = Viewport::default();
         v.append(&["earlier accepted reply".into()]);
@@ -853,6 +946,38 @@ mod tests {
         v.append(&["line 10".into()]);
         v.draw(&mut Vec::new(), (30, 5)).unwrap();
         assert_eq!(v.screen, ["line 0", "line 1", "line 2", "line 3", "prompt"]);
+    }
+
+    #[test]
+    fn backfilled_rows_do_not_move_the_top_row_or_composer() {
+        let mut viewport = Viewport::default();
+        viewport.set_heading(&["header".into()]);
+        viewport.start_replay();
+        viewport.append(
+            &(4..12)
+                .map(|id| format!("message {id}"))
+                .collect::<Vec<_>>(),
+        );
+        viewport.set_frame(
+            &Frame {
+                lines: vec!["prompt".into()],
+                cursor: None,
+            },
+            0,
+        );
+        viewport.draw(&mut Vec::new(), (40, 5)).unwrap();
+        viewport.scroll_lines(-4);
+        viewport.draw(&mut Vec::new(), (40, 5)).unwrap();
+        assert_eq!(viewport.screen[0], "message 4");
+        assert!(viewport.near_replay_start());
+        let previous_screen = viewport.screen.clone();
+        viewport.prepend_replay((0..4).map(|id| format!("message {id}")).collect());
+        viewport.draw(&mut Vec::new(), (40, 5)).unwrap();
+        assert_eq!(viewport.screen, previous_screen);
+        viewport.scroll_lines(-4);
+        viewport.draw(&mut Vec::new(), (40, 5)).unwrap();
+        assert_eq!(viewport.screen[0], "message 0");
+        assert_eq!(viewport.screen[4], "prompt");
     }
 
     #[test]

@@ -6,13 +6,11 @@ use gitcode::{
     config::{self, Overrides},
     credentials::{self, Secret, Source},
     headless::{
-        generate_completions, parse_stream_json_input, run_doctor_with_source, HeadlessEvent,
-        OutputFormat,
+        generate_completions, parse_stream_json_input, run_doctor_with_source, OutputFormat,
     },
     logging::Logger,
     mcp::{add_mcp_server, list_mcp_servers, remove_mcp_server, McpServerConfig},
     perm::{Engine, Mode},
-    provider::canonical::{Message, Role},
     theme::ColorMode,
     tools::Tools,
     usage::{render_cost_short, render_usage_panel, UsageLedger, UsageSummary},
@@ -21,6 +19,7 @@ use gitcode::{
 use std::{collections::BTreeMap, io::IsTerminal, path::PathBuf};
 
 mod detach;
+mod headless_run;
 
 #[derive(Parser)]
 #[command(name = "gitcode", version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GITCODE_COMMIT"), ")"), about = "Local-first terminal coding agent")]
@@ -58,6 +57,9 @@ struct Cli {
     continue_session: bool,
     #[arg(long)]
     resume: Option<String>,
+    /// Allow a headless resume to share existing history with the selected provider.
+    #[arg(long)]
+    share_session_history: bool,
     #[arg(long = "add-dir")]
     add_dirs: Vec<PathBuf>,
     #[arg(long)]
@@ -283,24 +285,6 @@ async fn logged_run() -> Result<(), String> {
     .map_err(|_| "Could not finish logging")?
 }
 
-async fn run_headless_turn(
-    agent: &mut Agent,
-    history: Vec<Message>,
-    progress: Option<&tokio::sync::mpsc::Sender<gitcode::provider::canonical::Event>>,
-    checkpoint: &gitcode::agent::TurnCheckpoint,
-) -> (Result<gitcode::agent::Outcome, String>, bool) {
-    let run = agent.run_with_checkpoint(history, progress, Some(checkpoint));
-    tokio::pin!(run);
-    tokio::select! {
-        biased;
-        outcome = &mut run => (outcome, false),
-        signal = tokio::signal::ctrl_c() => match signal {
-            Ok(()) => (Err("turn interrupted by operator".into()), true),
-            Err(_) => (run.await, false),
-        },
-    }
-}
-
 async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
     let root = std::env::current_dir().map_err(|_| "Could not determine the working directory")?;
     let home = gitcode::platform::home_dir()
@@ -331,6 +315,7 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
     })
     .await
     .map_err(|_| "Could not load configuration")?;
+    let mut provider_without_cli_overrides = None;
     if let Ok(config) = &mut config_res {
         if let Some(name) = cli.provider.as_deref() {
             if let Some(profile) = config.providers.iter().find(|profile| profile.name == name) {
@@ -349,6 +334,7 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
                 };
             }
         }
+        let original_provider = config.provider.clone();
         if let Some(url) = cli.base_url.as_ref() {
             config.provider.base_url.clone_from(url);
         }
@@ -358,6 +344,9 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
                 "openai-responses" => config::Protocol::OpenaiResponses,
                 _ => config::Protocol::Anthropic,
             };
+        }
+        if !config.provider.same_connection(&original_provider) {
+            provider_without_cli_overrides = Some(original_provider);
         }
         gitcode::theme::set_active(config.theme);
     }
@@ -414,7 +403,7 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
                 match action.as_str() {
                     "list" => {
                         for (srv, cfg) in list_mcp_servers(&mcp_path)? {
-                            println!("{srv}: {cfg:?}");
+                            println!("{}: {}", srv.escape_default(), cfg.transport());
                         }
                     }
                     "add" => {
@@ -559,22 +548,54 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
     let session_root = root.clone();
     let resume_id = cli.resume.clone();
     let continue_session = cli.continue_session;
+    let interactive_resume = if prompt.is_none() {
+        resume_id
+            .clone()
+            .map(gitcode::tui::app::ResumeTarget::Id)
+            .or_else(|| continue_session.then_some(gitcode::tui::app::ResumeTarget::Latest))
+    } else {
+        None
+    };
+    let defer_restore = interactive_resume.is_some();
     let (store, session) = tokio::task::spawn_blocking(move || {
         let store = gitcode::session::store::SessionStore::open(&session_home, &session_root)?;
-        let session = if let Some(id) = resume_id {
-            store.resume(&id)?
+        let session = if defer_restore {
+            None
+        } else if let Some(id) = resume_id {
+            Some(store.resume(&id)?)
         } else if continue_session {
-            let listing = store.resumable()?;
-            let latest = listing.sessions.first().ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "no session to continue")
-            })?;
-            let session = store.resume(&latest.id)?;
-            if let Some(warning) = listing.warning() {
-                eprintln!("{warning}. Continuing session {}.", session.id);
+            // Validate candidates in the picker order; never read the whole
+            // project just to identify the chat whose history we need.
+            let listing = store.preview_listing()?;
+            let mut skipped = listing.skipped_invalid;
+            let mut chosen = None;
+            for candidate in listing.sessions {
+                match store.resume(&candidate.id) {
+                    Ok(session) if !session.messages.is_empty() => {
+                        chosen = Some(session);
+                        break;
+                    }
+                    Ok(_) => (),
+                    Err(error) if error.kind() == std::io::ErrorKind::InvalidData => skipped += 1,
+                    Err(error) => return Err(error),
+                }
             }
-            session
+            let session = chosen.ok_or_else(|| {
+                std::io::Error::other(if skipped == 0 {
+                    "No saved chat to continue."
+                } else {
+                    "No recoverable chats. Invalid logs were left unchanged."
+                })
+            })?;
+            if skipped > 0 {
+                eprintln!(
+                    "Skipped {skipped} invalid chat log(s). Continuing session {}.",
+                    session.id
+                );
+            }
+            Some(session)
         } else {
-            store.create_auto(None)?
+            Some(store.create_auto(None)?)
         };
         Ok::<_, std::io::Error>((store, session))
     })
@@ -617,169 +638,59 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
     // `auto_compact = false` keeps the full conversation until the operator runs
     // `/compact`; the threshold then only affects the manual path.
     agent.compaction.set_automatic(config.auto_compact);
-    let checkpoint_store = store.clone();
-    let checkpoint_id = session.id.clone();
-    if let Ok(Ok(Some(data))) =
-        tokio::task::spawn_blocking(move || checkpoint_store.load_compaction(&checkpoint_id)).await
-    {
-        agent.compaction.restore(&data, &session.messages);
-    }
     if let Some(prompt) = prompt {
-        let format = OutputFormat::parse(&cli.output_format)?;
-        let emit = |event: HeadlessEvent| -> Result<(), String> {
-            use std::io::Write;
-            let mut stdout = std::io::stdout().lock();
-            writeln!(stdout, "{}", event.to_jsonl()?).map_err(|e| e.to_string())?;
-            stdout.flush().map_err(|e| e.to_string())
-        };
-        let mut history = session.messages.clone();
-        history.push(Message::text(Role::User, prompt));
-        let committed = history.len();
-        let writer = store.clone();
-        let id = session.id.clone();
-        let prompt = history.last().cloned().ok_or("missing prompt")?;
-        tokio::task::spawn_blocking(move || writer.append(&id, &prompt))
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
-        if format == OutputFormat::StreamJson {
-            let init = HeadlessEvent::Init {
-                session_id: session.id.clone(),
-                model: config.model.clone(),
-                provider: config.provider.name.clone(),
-                tools: Tools::definitions().into_iter().map(|d| d.name).collect(),
-            };
-            emit(init)?;
-        }
-        let checkpoint = gitcode::agent::TurnCheckpoint::new(history.clone());
-        let started = std::time::Instant::now();
-        let (result, partial, interrupted) = if format == OutputFormat::StreamJson {
-            let (sender, mut receiver) = tokio::sync::mpsc::channel(256);
-            let running = async {
-                let result =
-                    run_headless_turn(&mut agent, history, Some(&sender), &checkpoint).await;
-                drop(sender);
-                result
-            };
-            let output = async {
-                let mut partial = String::new();
-                while let Some(event) = receiver.recv().await {
-                    let event = match event {
-                        gitcode::provider::canonical::Event::TextDelta { text } => {
-                            partial.push_str(&text);
-                            Some(HeadlessEvent::MessageDelta { text })
-                        }
-                        gitcode::provider::canonical::Event::ThinkingDelta { text } => {
-                            Some(HeadlessEvent::ThinkingDelta { text })
-                        }
-                        gitcode::provider::canonical::Event::ToolStarted { id, name, input } => {
-                            Some(HeadlessEvent::ToolUse { id, name, input })
-                        }
-                        gitcode::provider::canonical::Event::ToolFinished {
-                            id,
-                            output,
-                            is_error,
-                            ..
-                        } => Some(HeadlessEvent::ToolResult {
-                            tool_use_id: id,
-                            content: output,
-                            is_error,
-                        }),
-                        gitcode::provider::canonical::Event::RetryNotice { .. }
-                        | gitcode::provider::canonical::Event::ResponseCommitted { .. } => {
-                            // Only the active attempt's unconfirmed tail can be
-                            // recovered. Prior accepted replies are in the checkpoint.
-                            partial.clear();
-                            None
-                        }
-                        _ => None,
-                    };
-                    if let Some(event) = event {
-                        emit(event)?;
-                    }
-                }
-                Ok::<_, String>(partial)
-            };
-            let ((result, interrupted), emitted) = tokio::join!(running, output);
-            (result, emitted?, interrupted)
-        } else {
-            let (result, interrupted) =
-                run_headless_turn(&mut agent, history, None, &checkpoint).await;
-            (result, String::new(), interrupted)
-        };
-        let outcome = match result {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                let recovered = if interrupted {
-                    checkpoint.interrupted(&partial)
-                } else {
-                    checkpoint.failed(&partial)
-                };
-                let appended = recovered[committed..].to_vec();
-                let compacted = agent.compaction.snapshot(&recovered).ok().flatten();
-                let id = session.id.clone();
-                let store = store.clone();
-                tokio::task::spawn_blocking(move || {
-                    store.append_many(&id, &appended)?;
-                    if let Some(data) = compacted {
-                        let _ = store.save_compaction(&id, &data);
-                    }
-                    Ok::<_, std::io::Error>(())
-                })
+        let session = session.ok_or("missing headless session")?;
+        let checkpoint_store = store.clone();
+        let checkpoint_id = session.id.clone();
+        if let Ok(Ok(Some(data))) =
+            tokio::task::spawn_blocking(move || checkpoint_store.load_compaction(&checkpoint_id))
                 .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
-                if matches!(format, OutputFormat::Json | OutputFormat::StreamJson) {
-                    emit(HeadlessEvent::Error {
-                        error: logger.redact(&error),
-                        duration_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-                    })?;
-                }
-                return Err(error);
+        {
+            agent.compaction.restore(&data, &session.messages);
+        }
+        use gitcode::session::store::ProviderScope;
+        let (writer_lease, previous_scope) = tokio::task::spawn_blocking({
+            let store = store.clone();
+            let id = session.id.clone();
+            let message_count = session.messages.len();
+            move || {
+                let lease = store.claim_writer(&id)?;
+                store.verify_message_count(&id, message_count)?;
+                let scope = store.load_provider_scope(&id)?;
+                Ok::<_, std::io::Error>((lease, scope))
             }
-        };
-        let id = session.id.clone();
-        let appended = outcome.messages[committed..].to_vec();
-        let ledger_home = home.clone();
-        let ledger_root = root.clone();
-        let ledger_provider = config.provider.name.clone();
-        let ledger_model = config.model.clone();
-        let request_usage = outcome.request_usage.clone();
-        let compacted = agent.compaction.snapshot(&outcome.messages).ok().flatten();
-        tokio::task::spawn_blocking(move || {
-            store.append_many(&id, &appended)?;
-            if let Some(data) = compacted {
-                let _ = store.save_compaction(&id, &data);
-            }
-            // A usage ledger failure must not discard a successful response.
-            if let Err(error) = gitcode::usage::record_turn(
-                &ledger_home,
-                &id,
-                &ledger_root,
-                &ledger_provider,
-                &ledger_model,
-                &request_usage,
-            ) {
-                eprintln!("Could not save usage statistics: {error}");
-            }
-            Ok::<_, std::io::Error>(())
         })
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-        match format {
-            OutputFormat::Text => println!("{}", outcome.text),
-            OutputFormat::Json | OutputFormat::StreamJson => {
-                let res = HeadlessEvent::Result {
-                    text: outcome.text,
-                    usage: outcome.usage,
-                    requests: outcome.requests as usize,
-                    duration_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-                    is_error: false,
-                };
-                emit(res)?;
-            }
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("Cannot verify where this chat can be shared: {error}"))?;
+        let _writer_lease = writer_lease;
+        let destination = config
+            .provider
+            .history_destination()
+            .map_err(|error| error.to_string())?;
+        if ProviderScope::needs_confirmation(
+            previous_scope.as_ref(),
+            &destination,
+            session.messages.len(),
+        ) && !cli.share_session_history
+        {
+            return Err("Chat history has an unverified or different provider. Use the original provider, start a new chat, or pass --share-session-history to share it with the selected provider.".into());
         }
+        let scope =
+            ProviderScope::approve(previous_scope.as_ref(), destination, session.messages.len());
+        if previous_scope.as_ref() != Some(&scope) {
+            store
+                .save_provider_scope(&session.id, &scope)
+                .map_err(|error| format!("Couldn't save chat sharing authorization: {error}"))?;
+        }
+        let format = OutputFormat::parse(&cli.output_format)?;
+        // Strip incompatible provider state from the request copy only. Its
+        // indices must still match the original journal held by _writer_lease.
+        let mut session = session;
+        if scope.filter_history(&mut session.messages) {
+            agent.compaction.clear();
+        }
+        headless_run::run(&mut agent, store, session, prompt, format, &config, logger).await?;
     } else {
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             return Err("Interactive mode requires a terminal. Use -p \"prompt\" instead".into());
@@ -807,6 +718,7 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
                 model: &config.model,
                 provider: &config.provider.name,
                 model_provider: &config.provider,
+                provider_without_cli_overrides: provider_without_cli_overrides.as_ref(),
                 provider_profiles: &config.providers,
                 cwd: &cwd,
                 branch: &branch,
@@ -814,7 +726,8 @@ async fn run(cli: Cli, logger: &mut Logger) -> Result<(), String> {
                 no_intro: cli.no_intro || !config.intro,
                 mouse_scroll_speed: config.mouse_scroll_speed,
                 scroll_animation: config.scroll_animation,
-                session: Some((store, session)),
+                resume: interactive_resume.map(|target| (store.clone(), target)),
+                session: session.map(|session| (store, session)),
             },
         )
         .await

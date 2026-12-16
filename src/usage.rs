@@ -77,7 +77,36 @@ pub struct UsageEntry {
     pub tokens_per_sec: f64,
 }
 
-/// Persist validated requests from one completed turn without inventing prices.
+/// Usage of one validated provider response with its actual model and worker.
+#[derive(Debug, Clone)]
+pub struct RequestUsage {
+    /// Model sent to the active provider.
+    pub model: String,
+    /// Main agent or the executing subagent profile name.
+    pub agent: String,
+    /// Token counts reported or estimated for this response.
+    pub usage: crate::provider::canonical::Usage,
+    /// Elapsed milliseconds for the logical request.
+    pub latency_ms: u64,
+}
+
+impl RequestUsage {
+    pub(crate) fn new(
+        model: &str,
+        agent: &str,
+        usage: crate::provider::canonical::Usage,
+        latency_ms: u64,
+    ) -> Self {
+        Self {
+            model: model.to_owned(),
+            agent: agent.to_owned(),
+            usage,
+            latency_ms,
+        }
+    }
+}
+
+/// Persist validated requests made by the main agent without inventing prices.
 pub fn record_turn(
     home: &Path,
     session_id: &str,
@@ -86,20 +115,56 @@ pub fn record_turn(
     model: &str,
     requests: &[(crate::provider::canonical::Usage, u64)],
 ) -> io::Result<()> {
+    let requests = requests
+        .iter()
+        .map(|(usage, latency_ms)| RequestUsage::new(model, "main", usage.clone(), *latency_ms));
+    write_requests(home, session_id, project, provider, requests)
+}
+
+/// Persist a completed turn's validated responses with per-request attribution.
+pub fn record_requests(
+    home: &Path,
+    session_id: &str,
+    project: &Path,
+    provider: &str,
+    requests: &[RequestUsage],
+) -> io::Result<()> {
+    write_requests(
+        home,
+        session_id,
+        project,
+        provider,
+        requests.iter().cloned(),
+    )
+}
+
+fn write_requests(
+    home: &Path,
+    session_id: &str,
+    project: &Path,
+    provider: &str,
+    requests: impl IntoIterator<Item = RequestUsage>,
+) -> io::Result<()> {
     let ledger = UsageLedger::open(home)?;
     let timestamp_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
         .min(u128::from(u64::MAX)) as u64;
-    for (usage, latency_ms) in requests {
+    for RequestUsage {
+        model,
+        agent,
+        usage,
+        latency_ms,
+    } in requests
+    {
         ledger.record(&UsageEntry {
             timestamp_ms,
             session_id: session_id.into(),
             project: project.display().to_string(),
             provider: provider.into(),
-            model: model.into(),
-            agent: "main".into(),
+            model,
+            agent,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             cache_read_tokens: usage.cache_read_tokens,
@@ -107,8 +172,8 @@ pub fn record_turn(
             reasoning_tokens: usage.reasoning_tokens,
             estimated: usage.estimated,
             cost_usd: None,
-            latency_ms: *latency_ms,
-            tokens_per_sec: usage.output_tokens as f64 / (*latency_ms as f64 / 1000.0).max(0.001),
+            latency_ms,
+            tokens_per_sec: usage.output_tokens as f64 / (latency_ms as f64 / 1000.0).max(0.001),
         })?;
     }
     Ok(())

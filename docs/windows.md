@@ -1,6 +1,6 @@
 # Native Windows port
 
-GitCode 5.0.0 ships a Windows x64 build alongside the Linux builds. Windows ARM64 can use the x64 build through emulation. Native Windows CI checks shell, process, CLI, disconnect recovery and installer behavior; it does not validate interactive clipboard or desktop toast display.
+GitCode 5.1.0 ships a Windows x64 build alongside the Linux builds. Windows ARM64 can use the x64 build through emulation. Native Windows CI checks shell, process, CLI, disconnect recovery and installer behavior; it does not validate interactive clipboard or desktop toast display.
 
 ## Requirements and shells
 

@@ -37,7 +37,7 @@ def main():
         env = os.environ.copy()
         env.update(HOME=str(home), USERPROFILE=str(home), PSMUX_DATA_DIR=str(data_dir),
                    PSMUX_NO_WARM="1", ANTHROPIC_API_KEY="fixture-key-only", GITCODE_ASCII="1",
-                   GITCODE_TEST_LAUNCH_LOG=str(launch_log))
+                   GITCODE_AUTO_TITLE="0", GITCODE_TEST_LAUNCH_LOG=str(launch_log))
         for key in ("TMUX", "TMUX_PANE", "PSMUX_SESSION", "PSMUX_TARGET_SESSION"):
             env.pop(key, None)
         env["PATH"] = str(Path(PSMUX).resolve().parent) + os.pathsep + env.get("PATH", "")
